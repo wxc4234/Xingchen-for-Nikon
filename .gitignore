@@ -1,0 +1,43 @@
+# Signing keys, user settings and device credentials
+.local/
+.env
+.env.*
+*.p12
+*.pfx
+*.p8
+*.pem
+*.key
+*.cer
+*.mobileprovision
+*.provisionprofile
+*.keystore
+*.jks
+keystore.properties
+local.properties
+xcuserdata/
+*.xcuserstate
+.DS_Store
+.idea/
+.vscode/
+
+# Build and device-test output
+DerivedData/
+build/
+.gradle/
+.cxx/
+*.xcarchive
+*.xcresult
+*.ipa
+*.apk
+*.aab
+*.idsig
+*.dSYM/
+*.log
+__pycache__/
+*.py[cod]
+
+# Use local test fixtures only
+*.[Nn][Ee][Ff]
+*.[Nn][Rr][Ww]
+*.[Dd][Nn][Gg]
+FramePortFixtures/

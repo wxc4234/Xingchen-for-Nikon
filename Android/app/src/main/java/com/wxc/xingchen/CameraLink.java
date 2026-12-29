@@ -1,0 +1,834 @@
+package com.wxc.xingchen;
+
+import android.content.Context;
+import android.graphics.*;
+import android.net.*;
+import android.os.SystemClock;
+import android.view.WindowManager;
+import org.json.*;
+import java.io.*;
+import java.net.*;
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.function.*;
+import javax.net.SocketFactory;
+
+final class CameraLink {
+    static final String[] FORMATS={"全部","仅 RAW","JPEG / HEIF"};
+    private final MainActivity a;
+    private final ExecutorService wire=Executors.newSingleThreadExecutor();
+    final BluetoothLink ble;
+    private volatile Ptp ptp;
+    private volatile int epoch;
+    volatile boolean online,connecting,demo,paused,live,working,automatic;
+    boolean loading,shooting,changing;
+    int format;
+    String error="";
+    private String identity="Nikon Z50II";
+    private int destination;
+    private final List<Integer> remaining=new ArrayList<>();
+    private final Set<Integer> known=new HashSet<>();
+    final List<Ptp.Photo> photos=new ArrayList<>();
+    final List<Ptp.Property> properties=new ArrayList<>();
+    final List<Job> jobs=new ArrayList<>();
+    private final Map<Integer,Ptp.Property> sampleProps=new LinkedHashMap<>();
+    private int demoNumber=4;
+    private Bitmap scene;
+    Runnable queueChange;
+    Consumer<Job> queueTick;
+    private boolean polling;
+    private boolean baseline;
+    private boolean refreshAfterQueue;
+    private boolean propsAfterQueue;
+    private boolean checking;
+    private final Deque<Long> retries=new ArrayDeque<>();
+    private String address;
+    private Recovery recovery;
+    private final Set<Integer> events=new LinkedHashSet<>();
+    private final Runnable reconnect=this::tryAgain;
+    private final Runnable heartbeat=this::probe;
+    private final Runnable arrival=this::eventPhotos;
+    private final android.util.LruCache<String,byte[]> previews=new android.util.LruCache<String,byte[]>(12*Ptp.MIB) {
+        @Override protected int sizeOf(String key,byte[] value) {return Math.max(1,value.length);}
+    };
+    private int liveToken;
+    private volatile boolean foreground=true;
+    private final Runnable poll=()->poll(false);
+    private final Runnable liveNext=this::liveTick;
+    private static final class Recovery {
+        final String serial,model;
+        final boolean watch,continueQueue;
+        final Set<Integer> previous;
+        Recovery(Ptp.Device device,boolean watch,boolean resume,Set<Integer> known) {
+            serial=device.identity();model=device.model;this.watch=watch;continueQueue=resume;
+            previous=new HashSet<>(known);
+        }
+    }
+    static final class Job {
+        final Ptp.Photo photo;
+        volatile long bytes;
+        String status="等待中";
+        volatile boolean finished;
+        boolean failed,active;
+        volatile String rate="";
+        Job(Ptp.Photo p) { photo=p; }
+    }
+    CameraLink(MainActivity activity) {
+        a=activity;ble=new BluetoothLink(activity);
+        format=a.preferences.getInt("transfer-format",1);
+        try {
+            JSONArray list=new JSONArray(a.preferences.getString("queue","[]"));
+            for(int i=0;i<list.length();i++) {
+                JSONObject j=list.getJSONObject(i);
+                Ptp.Photo p=new Ptp.Photo(j.getInt("id"),j.getString("name"),j.getString("date"),j.getLong("size"),j.getString("camera"));
+                Job task=new Job(p);task.bytes=Ptp.verified(partial(p));task.status="已暂停";
+                jobs.add(task);
+            }
+            paused=!jobs.isEmpty();
+        } catch(JSONException ignored) {jobs.clear();}
+    }
+    private void saveQueue() {
+        JSONArray records=new JSONArray();
+        try {
+            for(Job task:jobs) if(!task.finished && task.photo.sample<0) {
+                Ptp.Photo p=task.photo;
+                records.put(new JSONObject().put("id",p.id).put("name",p.name).put("date",p.date)
+                    .put("size",p.length).put("camera",p.cameraKey));
+            }
+            a.preferences.edit().putString("queue",records.toString()).apply();
+        } catch(JSONException ex) {a.toast("未能保存选片记录");}
+    }
+    boolean recovering() {return recovery!=null;}
+    private void post(int token,Runnable callback) {
+        a.main.post(()->{ if(epoch==token&&!a.isDestroyed()) callback.run(); });
+    }
+    String model() {return online?identity:"Nikon Z50II";}
+    String status() {
+        if(connecting) return recovery==null?"●  连接中":"●  正在重连";
+        if(demo) return "●  演示模式";
+        if(online) return "●  Wi-Fi 已连接";
+        if(ble.connected) return "●  蓝牙已连接";
+        return "●  未连接";
+    }
+    String summary() {
+        if(recovery!=null) return error;
+        if(online) return (demo?"本地体验":"Wi-Fi  ·  PTP/IP")+(automatic?"  ·  边拍边传":"");
+        if(ble.connected) return ble.name+(ble.battery>=0?"  ·  "+ble.battery+"%":"");
+        return "Wi-Fi   ·   蓝牙";
+    }
+    boolean supports(int op) {return demo || (online&&ptp!=null&&ptp.device!=null&&ptp.device.has(op));}
+    boolean canLive() {return supports(0x9201)&&supports(0x9202)&&supports(0x9203);}
+    boolean more() {return !remaining.isEmpty();}
+    int waiting() { int count=0; for(Job j:jobs) if(!j.finished) count++; return count; }
+
+    static InetAddress privateIp(String host) throws IOException {
+        if(!host.matches("[0-9]{1,3}(\\.[0-9]{1,3}){3}")) throw new IOException("请填写相机屏幕显示的局域网 IPv4 地址");
+        byte[] octets=new byte[4];
+        String[] parts=host.split("\\.");
+        for(int i=0;i<4;i++) {
+            int n=Integer.parseInt(parts[i]);
+            if(n>255) throw new IOException("地址超出范围");
+            octets[i]=(byte)n;
+        }
+        InetAddress address=InetAddress.getByAddress(octets);
+        if(!address.isSiteLocalAddress()&&!address.isLinkLocalAddress()) throw new IOException("请填写相机的局域网地址");
+        return address;
+    }
+    private SocketFactory wifi(InetAddress address) throws IOException {
+        ConnectivityManager manager=(ConnectivityManager)a.getSystemService(Context.CONNECTIVITY_SERVICE);
+        Network candidate=null;
+        for(Network network:manager.getAllNetworks()) {
+            NetworkCapabilities caps=manager.getNetworkCapabilities(network);
+            if(caps==null || !caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) continue;
+            candidate=network;
+            LinkProperties link=manager.getLinkProperties(network);
+            if(link!=null) for(RouteInfo route:link.getRoutes()) if(!route.isDefaultRoute()&&route.matches(address))
+                return network.getSocketFactory();
+        }
+        if(candidate==null) throw new IOException("请先在系统设置里加入相机 Wi-Fi，提示无互联网时选择保持连接");
+        return candidate.getSocketFactory();
+    }
+    void connect(String address,int target) {
+        if(connecting||online) return;
+        destination=target;
+        this.address=address.trim();
+        retries.clear();
+        open();
+    }
+    private void open() {
+        int token=++epoch;
+        connecting=true;
+        if(recovery==null) error="";
+        a.refreshCamera();
+        String id=a.preferences.getString("guid",null);
+        if(id==null) {id=UUID.randomUUID().toString();a.preferences.edit().putString("guid",id).apply();}
+        UUID guid=UUID.fromString(id);
+        String hostAddress=address;
+        wire.execute(()->{
+            try {
+                InetAddress host=privateIp(hostAddress);
+                Ptp p=new Ptp(wifi(host),new InetSocketAddress(host,Ptp.PORT),guid);
+                if(epoch!=token) return;
+                ptp=p;
+                Ptp.Device device=p.open(()->post(token,()->lost("相机连接已断开，请检查 Wi-Fi")),
+                    handle->post(token,()->event(handle)));
+                if(epoch!=token) {p.close();return;}
+                post(token,()->{
+                    if(recovery!=null&&(!device.identity().equals(recovery.serial)||!device.model.equals(recovery.model))) {
+                        p.close();recovery=null;
+                        lost("这不是刚才的相机，已保留暂停的任务。请检查 Wi-Fi。");
+                        return;
+                    }
+                    identity=displayName(device.model);
+                    a.preferences.edit().putString("camera-ip",hostAddress).apply();
+                    connected(false);
+                });
+            } catch(Exception ex) { post(token,()->lost(message(ex))); }
+        });
+    }
+
+    private String displayName(String model) {
+        if(model.toLowerCase(Locale.ROOT).replaceAll("[^0-9a-z]","").matches(".*z50(ii|2)")) return "Nikon Z50II";
+        return model.replaceFirst("(?i)^nikon ","Nikon ");
+    }
+    private String message(Exception e) {
+        if(e instanceof SocketTimeoutException || e instanceof ConnectException || e instanceof NoRouteToHostException)
+            return "相机未响应。请确认手机已加入相机 Wi-Fi，核对机身 IP，并关闭其他图传应用。";
+        if(e instanceof EOFException||e instanceof SocketException) return "连接中断，请检查相机是否休眠或已被其他软件占用";
+        return MainActivity.explain(e);
+    }
+    private void lost(String reason) {
+        Recovery saved=recovery;
+        Ptp p=ptp;
+        if(online&&!demo&&p!=null&&p.device!=null&&!p.device.identity().isEmpty()) {
+            saved=new Recovery(p.device,automatic&&baseline,!paused,known);
+        }
+        if(p!=null) p.close();
+        disconnect();
+        if(saved!=null) {
+            recovery=saved;
+            scheduleRetry();
+        } else {
+            error=reason;
+            if(a.editor==null&&!a.busy&&foreground) a.devices.connectionFailure(reason);
+            else a.toast(reason);
+        }
+    }
+    private void scheduleRetry() {
+        a.main.removeCallbacks(reconnect);
+        long now=SystemClock.elapsedRealtime();
+        while(!retries.isEmpty()&&now-retries.peekFirst()>100_000) retries.removeFirst();
+        long[] delays={600,1600,3500,7000};
+        if(retries.size()>=delays.length) {
+            recovery=null;connecting=false;error="暂时连不上原相机，已保留进度。请唤醒机身并检查 Wi-Fi。";
+            a.toast(error);
+        } else {
+            connecting=true;
+            error=foreground?"正在重连 "+(retries.size()+1)+"/"+delays.length:"回到前台后自动重连";
+            if(foreground) a.main.postDelayed(reconnect,delays[retries.size()]);
+        }
+        notifyQueue();a.refreshCamera();
+    }
+    private void tryAgain() {
+        if(recovery==null||!foreground||ptp!=null||a.isDestroyed()) return;
+        retries.addLast(SystemClock.elapsedRealtime());
+        open();
+    }
+    private void nextProbe() {
+        a.main.removeCallbacks(heartbeat);
+        if(foreground&&online&&!demo) a.main.postDelayed(heartbeat,12000);
+    }
+    private void probe() {
+        if(!foreground||!online||demo) return;
+        if(working||checking||polling||loading||live||changing||!supports(0x1004)) {nextProbe();return;}
+        int token=epoch;Ptp p=ptp;checking=true;
+        wire.execute(()->{
+            try {p.call(0x1004);}
+            catch(IOException ex) {if(!p.alive()){post(token,()->lost(message(ex)));return;}}
+            post(token,()->{checking=false;nextProbe();});
+        });
+    }
+    private void failure(Exception ex) {
+        if(!demo && (ptp==null||!ptp.alive())) lost(message(ex));
+        else {error=message(ex);a.toast(error);a.refreshCamera();}
+    }
+
+    void demo(int target) {
+        if(connecting||online) return;
+        destination=target;epoch++;identity="Nikon Z50II";
+        sampleProps.clear();
+        sample(0x5007,280,180,200,280,350,400,560,800,1100,1600);
+        sample(0x500d,40,5,10,20,40,80,167,333,1000,10000);
+        sample(0x500f,100,0,100,200,400,800,1600,3200,6400,12800);
+        sample(0x5010,0,-2000,-1000,-667,-333,0,333,667,1000,2000);
+        sample(0x5005,2,2,4,5,6,7,0x8010,0x8011);
+        sample(0x500e,1,1,2,3,4);
+        sample(0x500a,0x8010,1,0x8010,0x8011);
+        sample(0x500b,3,1,2,3,4);
+        sample(0x5001,96);
+        properties.clear();properties.addAll(sampleProps.values());
+        photos.clear();
+        for(int i=0;i<4;i++) {
+            long bytes=0;
+            try(InputStream input=a.getAssets().open(Shot.SAMPLES[i])) { bytes=input.available(); }catch(IOException ignored){}
+            Ptp.Photo p=new Ptp.Photo(i+1,Shot.LABELS[i]+".jpg","演示",bytes,"demo");
+            p.sample=i;photos.add(p);
+        }
+        connected(true);
+    }
+    private void sample(int id,long current,long... values) {
+        List<Long> options=new ArrayList<>();
+        for(long v:values) options.add(v);
+        sampleProps.put(id,new Ptp.Property(id,4,current,true,options));
+    }
+    private void connected(boolean local) {
+        Recovery plan=recovery;
+        recovery=null;
+        demo=local;online=true;connecting=false;error="";
+        automatic=plan!=null&&plan.watch;
+        if(plan!=null) {known.addAll(plan.previous);baseline=plan.watch;}
+        paused=waiting()>0&&(plan==null||!plan.continueQueue);
+        if(!paused) {
+            for(Job j:jobs) if(!j.failed&&!j.finished) j.status="等待中";
+            pump();
+        }
+        if(!demo) {
+            nextProbe();refresh();refreshProps();
+            if(automatic) schedule();
+        }
+        if(plan==null) a.show(destination);else a.refreshCamera();
+        a.toast(local?"演示模式已开启，不操作真实相机":plan==null?"已连接 "+identity:"已重新连接原相机");
+    }
+
+    void disconnect() {
+        ++epoch;++liveToken;
+        recovery=null;
+        a.main.removeCallbacks(reconnect);a.main.removeCallbacks(heartbeat);a.main.removeCallbacks(arrival);
+        a.main.removeCallbacks(poll);a.main.removeCallbacks(liveNext);
+        boolean stopLive=live;
+        live=automatic=polling=online=connecting=demo=shooting=changing=loading=working=false;
+        scene=null;paused=true;error="";known.clear();remaining.clear();photos.clear();properties.clear();
+        baseline=refreshAfterQueue=propsAfterQueue=checking=false;
+        events.clear();
+        for(Job j:jobs) if(!j.finished&&!j.failed) {j.active=false;j.status="已暂停";j.rate="";}
+        keepAwake();
+        Ptp p=ptp;ptp=null;
+        if(p!=null) {
+            if(p.device==null||!p.alive()) p.close();
+            else {
+                wire.execute(()->{
+                    try { if(stopLive) p.call(0x9202); } catch(IOException ignored) {}
+                    p.end();
+                });
+                a.main.postDelayed(p::close,1500);
+            }
+        }
+        if(a.devices!=null) a.devices.reset();
+        if(!a.isDestroyed()) a.refreshCamera();
+        notifyQueue();
+    }
+    void background() {
+        foreground=false;
+        ble.foreground(false);
+        a.main.removeCallbacks(reconnect);a.main.removeCallbacks(heartbeat);a.main.removeCallbacks(arrival);
+        if(a.devices!=null) a.devices.cancelTimer();
+        a.main.removeCallbacks(poll);
+        if(live) stopLive();
+        keepAwake();
+    }
+    void resume() {
+        foreground=true;
+        ble.foreground(true);
+        if(recovery!=null&&ptp==null) {scheduleRetry();return;}
+        pump();keepAwake();
+        if(online&&!demo) probe();
+        if(automatic) schedule();
+    }
+    private void keepAwake() {
+        if(working&&foreground) a.getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        else a.getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+    }
+    void close() {
+        disconnect();ble.disconnect();wire.shutdown();
+    }
+
+    void refresh() {
+        if(!online||demo||loading) { if(demo) a.refreshCamera();return; }
+        if(working||!foreground) {refreshAfterQueue=true;return;}
+        refreshAfterQueue=false;
+        loading=true;error="";
+        int token=epoch;Ptp p=ptp;
+        wire.execute(()->{
+            try {
+                List<Integer> ids=p.handles();
+                post(token,()->{
+                    if(!automatic||!baseline) {known.clear();known.addAll(ids);baseline=true;}
+                    remaining.clear();remaining.addAll(ids);
+                    photos.clear();loading=false;
+                    morePhotos();
+                });
+            } catch(Exception ex) {post(token,()->{loading=false;failure(ex);});}
+        });
+    }
+
+    void morePhotos() {
+        if(!online||demo||loading) return;
+        if(remaining.isEmpty()) {a.refreshCamera();return;}
+        List<Integer> page=new ArrayList<>(remaining.subList(0,Math.min(remaining.size(),32)));
+        loading=true;
+        fetch(page,false);
+    }
+    private void fetch(List<Integer> page,boolean incoming) {
+        fetchPage(page,incoming,0,epoch);
+    }
+    private void fetchPage(List<Integer> page,boolean incoming,int at,int token) {
+        if(epoch!=token||demo||!online) return;
+        if(at>=page.size()) {
+            if(incoming) {polling=false;schedule();}
+            else {
+                loading=false;
+                if(photos.isEmpty()&&!remaining.isEmpty()) morePhotos();
+            }
+            if(a.tab==1) a.refreshCamera();
+            return;
+        }
+        if(working||!foreground) {
+            // 不在原片队列里塞入整页缩略图事务。恢复后继续缺少的部分。
+            if(!foreground) {
+                if(incoming) {polling=false;events.addAll(page.subList(at,page.size()));}
+                else {loading=false;refreshAfterQueue=true;}
+            } else a.main.postDelayed(()->fetchPage(page,incoming,at,token),350);
+            return;
+        }
+        Ptp p=ptp;
+        wire.execute(()->{
+            if(token!=epoch) return;
+            try {
+                List<Ptp.Photo> batch=new ArrayList<>();
+                List<Integer> finished=new ArrayList<>();
+                int stop=Math.min(at+(incoming?1:3),page.size());
+                for(int i=at;i<stop&&!working&&foreground;i++) {
+                    if(token!=epoch) return;
+                    int id=page.get(i);
+                    try {
+                        Ptp.Photo photo=p.photo(id);
+                        if(photo!=null) {
+                            boolean reusable=!photo.date.isEmpty()&&!p.device.identity().isEmpty();
+                            if(reusable) photo.thumb=previews.get(photo.key);
+                            if(!working&&photo.thumb==null) {
+                                try {
+                                    byte[] preview=p.thumbnail(id);
+                                    if(preview.length>0) {
+                                        Bitmap small=Engine.bitmap(null,preview,372);
+                                        ByteArrayOutputStream sink=new ByteArrayOutputStream();
+                                        small.compress(Bitmap.CompressFormat.JPEG,85,sink);
+                                        small.recycle();photo.thumb=sink.toByteArray();
+                                        if(reusable) previews.put(photo.key,photo.thumb);
+                                    }
+                                } catch(IOException ex) {if(!p.alive()) throw ex;}
+                            }
+                            batch.add(photo);
+                        }
+                        finished.add(id);
+                    } catch(Ptp.Reply ex) {
+                        if(ex.code!=0x2009) throw ex;
+                        if(!incoming) finished.add(id);
+                    }
+                }
+                post(token,()->{
+                    if(incoming) {
+                        known.addAll(finished);
+                        for(Ptp.Photo item:batch) {
+                            photos.removeIf(v->v.id==item.id);photos.add(0,item);
+                            if(automatic&&item.matches(format)) add(Collections.singletonList(item));
+                        }
+                    } else {
+                        remaining.removeAll(finished);
+                        for(Ptp.Photo photo:batch) if(photos.stream().noneMatch(v->v.id==photo.id)) photos.add(photo);
+                    }
+                    if(a.tab==1&&!batch.isEmpty()) a.refreshCamera();
+                    int next=incoming?at+1:at+finished.size();
+                    fetchPage(page,incoming,next,token);
+                });
+            } catch(Exception ex) {
+                post(token,()->{loading=false;polling=false;failure(ex);if(automatic) schedule();});
+            }
+        });
+    }
+    private void event(int handle) {
+        if(!automatic||handle==0||handle==-1||known.contains(handle)||events.size()>=100) return;
+        events.add(handle);a.main.removeCallbacks(arrival);
+        a.main.postDelayed(arrival,200);
+    }
+    private void eventPhotos() {
+        if(!online||!automatic||!foreground||events.isEmpty()) return;
+        if(working||polling||!baseline) {a.main.postDelayed(arrival,600);return;}
+        events.removeAll(known);
+        if(events.isEmpty()) return;
+        List<Integer> page=new ArrayList<>(events);events.clear();
+        polling=true;fetch(page,true);
+    }
+    void automatic(boolean desired,int style) {
+        format=style;
+        a.preferences.edit().putInt("transfer-format",style).apply();
+        if(!online) {a.toast("请先连接相机");return;}
+        if(desired&&!automatic) baseline=false;
+        automatic=desired;
+        a.main.removeCallbacks(poll);
+        if(!desired) {events.clear();a.main.removeCallbacks(arrival);}
+        if(desired) {
+            if(!demo&&!baseline) {
+                int token=epoch;Ptp p=ptp;
+                wire.execute(()->{
+                    try {
+                        List<Integer> ids=p.handles();
+                        post(token,()->{
+                            if(!automatic) return;
+                            known.clear();known.addAll(ids);baseline=true;
+                            eventPhotos();
+                        });
+                    } catch(Exception ex) {post(token,()->{automatic=false;failure(ex);});}
+                });
+            }
+            schedule();
+        }
+        a.toast(desired?"只接收接下来新拍的照片":"已关闭边拍边传");a.refreshCamera();
+    }
+    private void schedule() {
+        a.main.removeCallbacks(poll);
+        if(automatic&&online&&foreground&&!demo) a.main.postDelayed(poll,5000);
+    }
+    private void poll(boolean forced) {
+        if(!online||demo||(!automatic&&!forced)||!foreground) return;
+        if(polling||working||!baseline) {schedule();return;}
+        polling=true;
+        int token=epoch;Ptp p=ptp;
+        wire.execute(()->{
+            try {
+                List<Integer> ids=p.handles();
+                post(token,()->{
+                    List<Integer> added=new ArrayList<>();
+                    for(int id:ids) if(!known.contains(id)) added.add(id);
+                    known.retainAll(new HashSet<>(ids));
+                    if(added.size()>100) {
+                        automatic=false;polling=false;
+                        a.toast("存储卡内容变化较大，请刷新相册后重新开启");return;
+                    }
+                    if(added.isEmpty()) {polling=false;schedule();}
+                    else fetch(added,true);
+                });
+            }catch(Exception e) {post(token,()->{polling=false;failure(e);schedule();});}
+        });
+    }
+
+    private boolean imported(Ptp.Photo photo) {
+        if(photo.sample<0&&(photo.date.isEmpty()||photo.cameraKey.contains("||"))) return false;
+        Shot previous=a.library.remote(photo.key);
+        return previous!=null&&previous.file.isFile()&&previous.file.length()==photo.length;
+    }
+    void add(List<Ptp.Photo> selected) {
+        for(Ptp.Photo photo:selected) {
+            Job j=null;
+            for(Job job:jobs) if(job.photo.key.equals(photo.key)) {j=job;break;}
+            if(j==null) {j=new Job(photo);jobs.add(j);}
+            if(j.active) continue;
+            // 重复选片复用同一条记录。若之前的图库副本已删除，这次选择允许重新传入。
+            j.failed=false;
+            j.finished=imported(photo);
+            j.bytes=j.finished?photo.length:Ptp.verified(partial(photo));
+            j.status=j.finished?"图库已有":paused?"已暂停":"等待中";
+        }
+        if(waiting()==0) paused=false;
+        saveQueue();notifyQueue();pump();
+    }
+    void pause() {
+        paused=true;
+        for(Job j:jobs) if(!j.finished&&!j.failed&&!j.active) j.status="已暂停";
+        notifyQueue();
+    }
+    void resumeJobs() {
+        if(!online) { a.toast("请先重新连接这台相机");return; }
+        for(Job j:jobs) if(!j.finished) {j.failed=false;if(!j.active)j.status="等待中";}
+        paused=false;notifyQueue();pump();
+    }
+    void clearFinished() { jobs.removeIf(j->j.finished);if(jobs.isEmpty()) paused=false;notifyQueue(); }
+    private File partial(Ptp.Photo p) { return new File(a.library.inbox,Library.key(p.key)+".part"); }
+    File captured(Ptp.Photo p) {return new File(a.getCacheDir(),Library.key(p.key)+".demo");}
+    void discard(Job j) {
+        if(j.active) return;
+        jobs.remove(j);File file=partial(j.photo);
+        file.delete();Ptp.checkpoint(file).delete();
+        if(waiting()==0) paused=false;
+        saveQueue();notifyQueue();
+    }
+    private void notifyQueue() {if(queueChange!=null) queueChange.run();}
+    private void pump() {
+        keepAwake();
+        if(working||!online||!foreground) return;
+        if(paused) {afterQueue();return;}
+        for(Job job:jobs) if(!job.failed&&!job.finished&&!job.active) {
+            if((job.photo.sample>=0)!=demo||(!demo&&!job.photo.cameraKey.startsWith(ptp.device.model+"|"+ptp.device.identity()+"|"))) {
+                job.status="等待连接原来的相机";job.failed=true;notifyQueue();continue;
+            }
+            working=true;job.active=true;job.status="正在传输";job.rate="";keepAwake();notifyQueue();
+            int token=epoch;Ptp p=ptp;
+            wire.execute(()->transfer(job,token,p));
+            return;
+        }
+        notifyQueue();
+        afterQueue();
+        if(a.tab==1||a.tab==3) a.refreshCamera();
+    }
+    private void afterQueue() {
+        if(refreshAfterQueue) refresh();
+        if(propsAfterQueue) refreshProps();
+        if(!events.isEmpty()) {a.main.removeCallbacks(arrival);eventPhotos();}
+    }
+    private void transfer(Job job,int token,Ptp p) {
+        Ptp.Photo photo=job.photo;
+        File file=partial(photo);
+        try {
+            if(token!=epoch) return;
+            if(imported(photo)) {file.delete();Ptp.checkpoint(file).delete();post(token,()->finished(job,true));return;}
+            boolean ready;
+            if(photo.sample>=0) {
+                if(photo.id<=4) {
+                    try(InputStream src=a.getAssets().open(Shot.SAMPLES[photo.sample]);
+                        FileOutputStream out=new FileOutputStream(file)) { Library.copy(src,out,Library.MAX_BYTES); }
+                } else {
+                    File shot=captured(photo);
+                    if(!shot.isFile()) throw new IOException("样片已过期，请再次拍摄");
+                    try(InputStream in=new FileInputStream(shot);FileOutputStream out=new FileOutputStream(file)) {
+                        Library.copy(in,out,Library.MAX_BYTES);
+                    }
+                }
+                ready=true;
+            } else {
+                long[] timing={-1,0,0};
+                ready=p.download(photo,file,bytes->{
+                    job.bytes=bytes;
+                    long now=SystemClock.elapsedRealtime();
+                    if(timing[0]<0||bytes<timing[0]) {timing[0]=bytes;timing[1]=now;}
+                    if(now-timing[2]<240&&bytes!=photo.length) return;
+                    timing[2]=now;
+                    if(now-timing[1]>300 && bytes>timing[0]) {
+                        double rate=(bytes-timing[0])*1000.0/(now-timing[1]);
+                        job.rate=rate>=1_000_000?String.format(Locale.US,"%.1f MB/s",rate/1e6):
+                            String.format(Locale.US,"%.0f KB/s",rate/1000);
+                    }
+                    post(token,()->{if(queueTick!=null) queueTick.accept(job);});
+                },()->paused||!foreground||epoch!=token);
+            }
+            if(token!=epoch) return;
+            if(!ready) {
+                post(token,()->{working=false;job.active=false;job.status="已暂停";notifyQueue();pump();});
+                return;
+            }
+            if(file.length()!=photo.length) throw new IOException("文件长度与相机记录不符");
+            int count=a.library.all().size();
+            try(InputStream in=new FileInputStream(file)) {a.library.receive(in,photo.name,photo.sample,photo.key);}
+            file.delete();
+            boolean duplicate=a.library.all().size()==count;
+            post(token,()->finished(job,duplicate));
+        } catch(Exception | OutOfMemoryError e) {
+            post(token,()->{
+                if(p!=null&&!p.alive()) {
+                    job.bytes=Ptp.verified(file);
+                    lost("传输中断，重连后可从队列继续");return;
+                }
+                job.active=false;job.failed=true;job.status=MainActivity.explain(e);
+                working=false;notifyQueue();
+                pump();
+            });
+        }
+    }
+    private void finished(Job job,boolean duplicate) {
+        working=false;job.finished=true;job.active=false;job.bytes=job.photo.length;
+        job.status=duplicate?"图库已有":"已存入图库";saveQueue();notifyQueue();pump();
+    }
+
+    private List<Ptp.Property> readProps(Ptp p) throws IOException {
+        List<Ptp.Property> values=new ArrayList<>();
+        if(!p.device.has(0x1014)) return values;
+        for(int code:Ptp.Property.ORDER) {
+            if(code==0x500d && values.stream().anyMatch(v->v.id==0xd100&&v.writable)) continue;
+            if(!p.device.props.contains(code)) continue;
+            try {
+                Ptp.Property value=p.read(code);
+                if(code==0x500d) values.removeIf(v->v.id==0xd100);
+                values.add(value);
+            } catch(IOException ex) {if(!p.alive()) throw ex;}
+        }
+        return values;
+    }
+    void refreshProps() {
+        if(demo||!online||changing) return;
+        if(working||!foreground) {propsAfterQueue=true;return;}
+        propsAfterQueue=false;
+        int token=epoch; Ptp p=ptp;changing=true;
+        wire.execute(()->{
+            try {
+                List<Ptp.Property> props=readProps(p);
+                post(token,()->{changing=false;properties.clear();properties.addAll(props);a.refreshCamera();});
+            } catch(Exception e) {post(token,()->{changing=false;failure(e);});}
+        });
+    }
+    void apply(Ptp.Property item,long choice) {
+        if(!online||changing||!item.writable||!item.values.contains(choice)||!supports(0x1016)) return;
+        if(demo) {
+            sampleProps.put(item.id,new Ptp.Property(item.id,item.type,choice,true,item.values));
+            properties.clear();properties.addAll(sampleProps.values());
+            if(live) updateDemo();
+            a.refreshCamera();return;
+        }
+        changing=true;int token=epoch;Ptp p=ptp;
+        wire.execute(()->{
+            try {
+                if(token!=epoch||!foreground) {post(token,()->changing=false);return;}
+                p.set(item.id,choice);
+                List<Ptp.Property> values=readProps(p);
+                post(token,()->{properties.clear();properties.addAll(values);changing=false;a.toast("已从相机确认参数");a.refreshCamera();});
+            } catch(Exception e) {post(token,()->{changing=false;failure(e);refreshProps();});}
+        });
+    }
+    void focus() {
+        if(!online||!supports(0x90c1)) {a.toast("当前模式不支持自动对焦");return;}
+        if(demo) {a.toast("演示对焦完成");return;}
+        Ptp p=ptp;int token=epoch;
+        wire.execute(()->{
+            if(token!=epoch||!foreground) return;
+            try {p.call(0x90c1);post(token,()->a.toast("已发送自动对焦")); }
+            catch(Exception e){post(token,()->failure(e));}
+        });
+    }
+
+    private Edit demoExposure() {
+        Edit e=new Edit();
+        double iso=sampleProps.get(0x500f).current,ap=sampleProps.get(0x5007).current,shutter=sampleProps.get(0x500d).current;
+        double exposure=Math.log((iso==0?100:iso)/100.0*shutter/40*Math.pow(280/ap,2))/Math.log(2);
+        e.knobs[0]=(int)Math.max(-170,Math.min(170,exposure*36+sampleProps.get(0x5010).current*.1));
+        long wb=sampleProps.get(0x5005).current;
+        e.knobs[9]=wb==6?-38:wb==0x8010?27:wb==0x8011?45:wb==5?-15:wb==4?8:0;
+        return e;
+    }
+    private Bitmap sampleScene(Edit e,int size) throws IOException {
+        Bitmap source;
+        try(InputStream in=a.getAssets().open(Shot.SAMPLES[2])) { source=BitmapFactory.decodeStream(in); }
+        Bitmap reduced=Engine.fit(source,size);
+        if(source!=reduced) source.recycle();
+        return a.engine.compose(reduced,null,e,null,e,false,true);
+    }
+    private void updateDemo() {
+        int token=epoch;Edit spec=demoExposure();
+        wire.execute(()->{
+            try {
+                Bitmap image=sampleScene(spec,980);
+                post(token,()->{if(live){scene=image;a.devices.frame(image);}});
+            }catch(Exception e){post(token,()->failure(e));}
+        });
+    }
+    Bitmap liveImage() {return scene;}
+    void beginLive() {
+        if(!online||live||!canLive()) return;
+        live=true;
+        int run=++liveToken;
+        a.devices.liveChanged();
+        if(demo) { updateDemo();return; }
+        int token=epoch;Ptp p=ptp;
+        wire.execute(()->{
+            try {
+                p.call(0x9201);
+                post(token,()->{ if(run==liveToken&&live) liveTick(); });
+            } catch(Exception e) {
+                post(token,()->{if(run==liveToken) {live=false;failure(e);}});
+            }
+        });
+    }
+    private int busyResponses;
+    private void liveTick() {
+        if(!live||demo||!online) return;
+        if(working) {a.main.postDelayed(liveNext,250);return;}
+        int run=liveToken,token=epoch; Ptp p=ptp;
+        wire.execute(()->{
+            try {
+                Bitmap image=Engine.bitmap(null,p.liveFrame(),1400);
+                post(token,()->{
+                    if(!live||run!=liveToken) return;
+                    busyResponses=0;scene=image;a.devices.frame(image);
+                    a.main.postDelayed(liveNext,65);
+                });
+            } catch(Exception e) {
+                post(token,()->{
+                    if(!live||run!=liveToken) return;
+                    if(e instanceof Ptp.Reply&&((Ptp.Reply)e).code==0x2019&&busyResponses++<12) {
+                        a.main.postDelayed(liveNext,180);return;
+                    }
+                    stopLive();failure(e);
+                });
+            }
+        });
+    }
+    void stopLive() {
+        if(!live) return;
+        live=false;liveToken++;scene=null;busyResponses=0;
+        a.main.removeCallbacks(liveNext);
+        if(!demo && ptp!=null) {
+            Ptp p=ptp;
+            wire.execute(()->{try{p.call(0x9202);}catch(IOException ignored){}});
+        }
+        if(a.devices!=null) a.devices.liveChanged();
+    }
+
+    void shoot() {
+        if(shooting||!online||!foreground||(!supports(0x100e)&&!supports(0x9207))) return;
+        shooting=true;
+        int token=epoch;
+        Ptp p=ptp;
+        boolean example=demo;
+        Edit exp=example?demoExposure():null;
+        long iso=example?sampleProps.get(0x500f).current:0;
+        long aperture=example?sampleProps.get(0x5007).current:0;
+        long shutter=example?sampleProps.get(0x500d).current:0;
+        int id=example?++demoNumber:0;
+        wire.execute(()->{
+            try {
+                if(token!=epoch||!foreground) {post(token,()->shooting=false);return;}
+                if(example) {
+                    Bitmap result=sampleScene(exp,1800);
+                    String date=new java.text.SimpleDateFormat("yyyyMMdd'T'HHmmss",Locale.US).format(new Date());
+                    String name=String.format(Locale.US,"演示_%04d.jpg",id);
+                    File draft=File.createTempFile("captured",".jpg",a.getCacheDir());
+                    try(FileOutputStream out=new FileOutputStream(draft)) {
+                        if(!result.compress(Bitmap.CompressFormat.JPEG,96,out)) throw new IOException("保存演示照片失败");
+                    } finally { result.recycle(); }
+                    android.media.ExifInterface meta=new android.media.ExifInterface(draft.getAbsolutePath());
+                    meta.setAttribute(android.media.ExifInterface.TAG_USER_COMMENT,"Demo "+System.currentTimeMillis());
+                    meta.setAttribute(android.media.ExifInterface.TAG_MAKE,"Nikon");
+                    meta.setAttribute(android.media.ExifInterface.TAG_MODEL,"Z50_2");
+                    meta.setAttribute(android.media.ExifInterface.TAG_FOCAL_LENGTH,"24/1");
+                    meta.setAttribute(android.media.ExifInterface.TAG_ISO_SPEED_RATINGS,String.valueOf(iso));
+                    meta.setAttribute(android.media.ExifInterface.TAG_F_NUMBER,String.valueOf(aperture/100.0));
+                    meta.setAttribute(android.media.ExifInterface.TAG_EXPOSURE_TIME,String.valueOf(shutter/10000.0));
+                    meta.saveAttributes();
+                    Ptp.Photo photo=new Ptp.Photo(id,name,date,draft.length(),"demo");
+                    photo.sample=2;
+                    if(!draft.renameTo(captured(photo))) throw new IOException("演示存储不足");
+                    post(token,()->{
+                        shooting=false;photos.add(0,photo);
+                        if(automatic&&photo.matches(format)) add(Collections.singletonList(photo));
+                        a.toast("演示拍摄完成，已加入演示相册");
+                        a.devices.captured();
+                    });
+                } else {
+                    p.shoot();
+                    post(token,()->{
+                        shooting=false;a.toast("相机已确认快门指令");
+                        a.main.postDelayed(()->{ if(epoch==token) poll(true); },1300);
+                        a.devices.captured();
+                    });
+                }
+            }catch(Exception e) {post(token,()->{shooting=false;failure(e);});}
+        });
+    }
+}

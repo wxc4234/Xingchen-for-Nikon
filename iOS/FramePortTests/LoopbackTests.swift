@@ -1,0 +1,424 @@
+import XCTest
+import Network
+@testable import FramePort
+
+private actor BatchTrace {
+    enum Intervention { case ok, busy, cut, reject }
+    var starts = [UInt32: [Int]]()
+    var cut = false
+    var busy = false
+    var reject = false
+    var sessions = 0
+    var commands = [UInt16]()
+    let swap: Bool
+    init(swap: Bool) { self.swap = swap }
+    func identify() -> String {
+        sessions += 1
+        return swap && sessions > 1 ? "NEXT" : "PEER"
+    }
+    func record(_ code: UInt16) { commands.append(code) }
+    func read(_ key: UInt32, offset: Int, count: Int) -> Intervention {
+        starts[key, default: []].append(offset)
+        if key == 3 && !busy { busy = true; return .busy }
+        if key == 2 && offset > 0 && !cut { cut = true; return .cut }
+        if key == 1 && count > 2 * 1024 * 1024 { reject = true; return .reject }
+        return .ok
+    }
+}
+
+// 只监听测试模拟器本机。将一张可选的真实 NEF 封进 PTP/IP 包，拆开发送长度头、Data 和 EndData。
+private final class LoopbackPeer: @unchecked Sendable {
+    let connection: NWConnection
+    let sample: Data
+    let demo = DemoWire()
+    let batch: [UInt32: Data]
+    let trace: BatchTrace?
+
+    init(_ connection: NWConnection, _ sample: Data, batch: [UInt32: Data] = [:], trace: BatchTrace? = nil) {
+        self.connection = connection
+        self.sample = sample
+        self.batch = batch
+        self.trace = trace
+    }
+
+    func read(_ size: Int) async throws -> Data {
+        guard size != 0 else { return Data() }
+        var result = Data()
+        while result.count < size {
+            let n = size - result.count
+            let bytes: Data = try await withCheckedThrowingContinuation { continuation in
+                connection.receive(minimumIncompleteLength: 1, maximumLength: n) { bytes, _, _, error in
+                    if let bytes, !bytes.isEmpty, error == nil { continuation.resume(returning: bytes) }
+                    else { continuation.resume(throwing: CameraFault.lost) }
+                }
+            }
+            result.append(bytes)
+        }
+        return result
+    }
+
+    func send(_ bytes: Data) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            connection.send(content: bytes, completion: .contentProcessed { error in
+                if let error { continuation.resume(throwing: error) }
+                else { continuation.resume() }
+            })
+        }
+    }
+
+    private func respond(_ id: UInt32, with bytes: Data) async throws {
+        var size = Data()
+        size.put(id)
+        size.put(UInt64(bytes.count))
+        let start = Data.frame(9, size)
+        try await send(start.prefix(3))
+        try await send(start.dropFirst(3))
+        let split = min(4096, bytes.count / 2)
+        var a = Data()
+        a.put(id)
+        a.append(bytes.prefix(split))
+        try await send(.frame(10, a))
+        var b = Data()
+        b.put(id)
+        b.append(bytes.dropFirst(split))
+        var response = Data()
+        response.put(UInt16(0x2001))
+        response.put(id)
+        try await send(Data.frame(12, b) + Data.frame(7, response))
+    }
+
+    func serve() async {
+        defer { connection.cancel() }
+        do {
+            while true {
+                let header = try await read(8)
+                var h = Reader(header)
+                let length = try h.number(UInt32.self)
+                let kind = try h.number(UInt32.self)
+                guard (8...1024).contains(length) else { return }
+                let payload = try await read(Int(length) - 8)
+                var serial: String?
+                if kind == 14 { continue }
+                if kind == 6 {
+                    var r = Reader(payload)
+                    guard try r.number(UInt32.self) == 1 else { return }
+                    let code = try r.number(UInt16.self)
+                    let id = try r.number(UInt32.self)
+                    await trace?.record(code)
+                    if code == 0x1001 { serial = await trace?.identify() }
+                    if code == 0x1008 {
+                        let key = try r.number(UInt32.self)
+                        let sample = batch[key] ?? self.sample
+                        var entry = Data()
+                        entry.put(UInt32(1))
+                        entry.put(UInt16(0x3800))
+                        entry.put(UInt16(0))
+                        entry.put(UInt32(sample.count))
+                        entry.append(Data(count: 40))
+                        for s in [batch.isEmpty ? "SAMPLE.NEF" : "BATCH_\(key).NEF", "20241208T165315"] {
+                            entry.put(UInt8(s.utf16.count + 1))
+                            for word in (s + "\0").utf16 { entry.put(word) }
+                        }
+                        try await respond(id, with: entry)
+                        continue
+                    }
+                    if code == 0x101B {
+                        let key = try r.number(UInt32.self)
+                        let sample = batch[key] ?? self.sample
+                        let offset = Int(try r.number(UInt32.self))
+                        let count = Int(try r.number(UInt32.self))
+                        guard offset + count <= sample.count else { return }
+                        if let trace {
+                            let action = await trace.read(key, offset: offset, count: count)
+                            if action == .cut {
+                                var start = Data()
+                                start.put(id)
+                                start.put(UInt64(count))
+                                var fragment = Data()
+                                fragment.put(id)
+                                fragment.append(sample.subdata(in: offset..<(offset + min(600_000, count))))
+                                try await send(Data.frame(9, start) + Data.frame(10, fragment))
+                                return
+                            }
+                            if action != .ok {
+                                var status = Data()
+                                status.put(UInt16(action == .busy ? 0x2019 : 0x201D))
+                                status.put(id)
+                                try await send(.frame(7, status))
+                                continue
+                            }
+                        }
+                        // 每次分段请求加入固定响应时间，便于比较相同文件与相同延迟下的往返次数。
+                        try await Task.sleep(for: .milliseconds(35))
+                        try await respond(id, with: sample.subdata(in: offset..<(offset + count)))
+                        continue
+                    }
+                }
+                try await demo.send(header + payload)
+                while true {
+                    let head = try await demo.read(8, waitingForEvent: false)
+                    var r = Reader(head)
+                    let len = Int(try r.number(UInt32.self))
+                    let type = try r.number(UInt32.self)
+                    var body = try await demo.read(len - 8, waitingForEvent: false)
+                    if let serial, let pattern = "DEMO".data(using: .utf16LittleEndian),
+                       let range = body.range(of: pattern), let value = serial.data(using: .utf16LittleEndian) {
+                        body.replaceSubrange(range, with: value)
+                    }
+                    try await send(head + body)
+                    if type == 4 {
+                        var added = Data()
+                        added.put(UInt16(0x4002))
+                        added.put(UInt32.max)
+                        added.put(UInt32(42))
+                        try await send(Data.frame(13) + Data.frame(8, added))
+                    }
+                    if [2, 4, 7].contains(type) { break }
+                }
+            }
+        } catch { return }
+    }
+}
+
+final class LoopbackTests: XCTestCase {
+    // NWListener.cancel 异步释放固定端口。等待取消完成，避免下一用例偶发 Address already in use。
+    private func closeAfterTest(_ listener: NWListener) {
+        addTeardownBlock {
+            await withCheckedContinuation { (end: CheckedContinuation<Void, Never>) in
+                listener.stateUpdateHandler = { state in
+                    if case .cancelled = state { end.resume() }
+                }
+                listener.cancel()
+            }
+        }
+    }
+
+    func testSlowProgressSurvivesThenTimeout() async throws {
+        let params = NWParameters.tcp
+        params.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: 15740)
+        params.allowLocalEndpointReuse = true
+        let listener = try NWListener(using: params)
+        closeAfterTest(listener)
+        let ready = expectation(description: "slow local sender")
+        listener.stateUpdateHandler = { state in if case .ready = state { ready.fulfill() } }
+        let queue = DispatchQueue(label: "FramePort.test.slow")
+        let part = Data(repeating: 97, count: 8192)
+        listener.newConnectionHandler = { connection in
+            connection.start(queue: queue)
+            Task {
+                let peer = LoopbackPeer(connection, Data())
+                do {
+                    for _ in 0..<11 {
+                        try await Task.sleep(for: .seconds(2))
+                        try await peer.send(part)
+                    }
+                    // 保持 TCP 打开，再故意停止发送，必须能识别真实卡住的传输。
+                    _ = try await peer.read(1)
+                } catch { connection.cancel() }
+            }
+        }
+        listener.start(queue: queue)
+        await fulfillment(of: [ready], timeout: 5)
+        let wire = CameraTCP(host: "127.0.0.1")
+        defer { wire.stop() }
+        wire.start()
+        let start = ContinuousClock.now
+        let bytes = try await wire.read(part.count * 11, waitingForEvent: false)
+        XCTAssertEqual(bytes, Data(repeating: 97, count: part.count * 11))
+        XCTAssertGreaterThan(ContinuousClock.now - start, .seconds(20))
+        let stalled = ContinuousClock.now
+        do { _ = try await wire.read(8, waitingForEvent: false); XCTFail("空闲超时不应返回数据") }
+        catch {
+            XCTAssertEqual(error as? CameraFault, .timeout)
+            XCTAssertGreaterThan(ContinuousClock.now - stalled, .seconds(19))
+        }
+    }
+
+    @MainActor func testBatchRecovery() async throws { try await batch(swap: false) }
+    @MainActor func testChangedBodyBlocksResume() async throws { try await batch(swap: true) }
+
+    @MainActor private func waitFor(_ condition: () -> Bool) async throws {
+        let start = ContinuousClock.now
+        while !condition() {
+            if ContinuousClock.now - start > .seconds(14) { throw Note("等待相机测试状态超时") }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+    }
+
+    // 三张不同的原片。第三张先遇到相机忙，第二张在半包时断网，第一张手动暂停且不支持大分段。
+    @MainActor private func batch(swap: Bool) async throws {
+        let folder = URL.documentsDirectory.appending(path: "FramePortFixtures")
+        let names = ["DSC_0060_DX_Lossless.NEF", "DSC_0061_DX_HE_Star.NEF", "DSC_0062_DX_HE.NEF"]
+        var samples = [UInt32: Data]()
+        for (i, name) in names.enumerated() {
+            let url = folder.appending(path: name)
+            if FileManager.default.fileExists(atPath: url.path) {
+                samples[UInt32(i + 1)] = try Data(contentsOf: url)
+            } else {
+                let jpeg = try Data(contentsOf: XCTUnwrap(Demo.Summit.url))
+                samples[UInt32(i + 1)] = jpeg + Data(repeating: UInt8(i), count: 6_000_000)
+            }
+        }
+        let batch = samples
+        let trace = BatchTrace(swap: swap)
+        let params = NWParameters.tcp
+        params.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: 15740)
+        params.allowLocalEndpointReuse = true
+        let listener = try NWListener(using: params)
+        closeAfterTest(listener)
+        let ready = expectation(description: "batch listener")
+        listener.stateUpdateHandler = { state in if case .ready = state { ready.fulfill() } }
+        let queue = DispatchQueue(label: "FramePort.test.batch")
+        listener.newConnectionHandler = { connection in
+            connection.start(queue: queue)
+            Task { await LoopbackPeer(connection, Data(), batch: batch, trace: trace).serve() }
+        }
+        listener.start(queue: queue)
+        await fulfillment(of: [ready], timeout: 5)
+        let index = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        let tasks = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        let library = Library(catalog: index)
+        let store = CameraStore(library: library, queueURL: tasks, createSession: { _ in CameraSession(host: "127.0.0.1") })
+        defer {
+            store.disconnect(abrupt: true)
+            let fm = FileManager.default
+            for item in library.shots { try? fm.removeItem(at: item.original) }
+            for job in store.jobs {
+                try? fm.removeItem(at: job.file.partial)
+                try? fm.removeItem(at: job.file.partial.appendingPathExtension("offset"))
+            }
+            try? fm.removeItem(at: tasks)
+            try? fm.removeItem(at: index)
+        }
+        store.connect()
+        try await waitFor { store.files.count == 3 }
+        XCTAssertEqual(store.info?.serial, "PEER")
+        let items = store.files
+        store.applicationActive(false)
+        XCTAssertTrue(store.online)
+        store.enqueue([items[2]], show: false)
+        store.pauseAll()
+        store.applicationActive(true)
+        store.enqueue(Array(items.prefix(2)), show: false)
+        try await waitFor { store.reconnecting }
+        let restored = CameraStore(library: library, queueURL: tasks)
+        XCTAssertEqual(restored.jobs.map(\.file.id), [1, 2])
+        XCTAssertTrue(restored.jobs.allSatisfy { $0.state == .paused })
+        XCTAssertFalse(restored.online)
+        try await waitFor { !store.connecting }
+        let sessions = await trace.sessions
+        XCTAssertEqual(sessions, 2)
+        XCTAssertEqual(store.jobs.first?.state, .paused)
+        if swap {
+            XCTAssertFalse(store.online)
+            XCTAssertEqual(library.shots.count, 1)
+            XCTAssertEqual(store.jobs.last?.state, .paused)
+            XCTAssertTrue(store.message?.contains("刚才的相机") == true)
+            return
+        }
+        XCTAssertTrue(store.online)
+        try await waitFor { store.pending == 1 }
+        let log = await trace.starts
+        XCTAssertEqual(log[2]?.filter { $0 == 0 }.count, 1)
+        XCTAssertEqual(log[2]?.prefix(4).map { $0 }, [0, 2_097_152, 2_080_768, 2_097_152])
+        XCTAssertEqual(log[3]?.filter { $0 == 0 }.count, 2)
+        XCTAssertNil(log[1])
+        store.resumeAll()
+        try await waitFor { store.pending == 0 }
+        let rejected = await trace.reject
+        XCTAssertTrue(rejected)
+        XCTAssertEqual(library.shots.count, 3)
+        for item in items {
+            let shot = try XCTUnwrap(library.shots.first { $0.importedFrom == item.key })
+            XCTAssertEqual(try Data(contentsOf: shot.original), batch[item.id])
+            print("BATCH PASS", item.id, shot.bytes, shot.ext)
+        }
+        let reads = await trace.starts
+        store.enqueue(items, show: false)
+        XCTAssertTrue(store.jobs.allSatisfy { $0.state == .duplicate })
+        let after = await trace.starts
+        XCTAssertEqual(reads, after)
+        XCTAssertTrue(CameraStore(library: library, queueURL: tasks).jobs.isEmpty)
+        let commands = await trace.commands
+        XCTAssertTrue(Set(commands).isDisjoint(with: [0x1016, 0x100E, 0x90C1, 0x9207]))
+        store.disconnect(abrupt: true)
+        try await Task.sleep(for: .milliseconds(750))
+        XCTAssertFalse(store.online || store.connecting)
+    }
+
+    func testFragmentedTCPAndResume() async throws {
+        let url = URL.documentsDirectory.appending(path: "FramePortFixtures/DSC_0060_DX_Lossless.NEF")
+        let bytes: Data
+        if FileManager.default.fileExists(atPath: url.path) {
+            bytes = try Data(contentsOf: url)
+            print("TCP NEF fixture size", bytes.count)
+        } else {
+            bytes = Data(repeating: 0xD8, count: 5_000_123)
+            print("TCP transport only, synthetic payload", bytes.count)
+        }
+        let params = NWParameters.tcp
+        params.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: 15740)
+        params.allowLocalEndpointReuse = true
+        let listener = try NWListener(using: params)
+        closeAfterTest(listener)
+        let ready = expectation(description: "local listener")
+        listener.stateUpdateHandler = { state in
+            if case .ready = state { ready.fulfill() }
+        }
+        let queue = DispatchQueue(label: "FramePort.test.loopback")
+        listener.newConnectionHandler = { connection in
+            connection.start(queue: queue)
+            Task { await LoopbackPeer(connection, bytes).serve() }
+        }
+        listener.start(queue: queue)
+        await fulfillment(of: [ready], timeout: 5)
+        let camera = CameraSession(host: "127.0.0.1")
+        defer { camera.abort() }
+        let events = ProgressLog()
+        _ = try await camera.begin(guid: UUID(), objectAdded: { id in await events.append(Int(id)) }, disconnected: {})
+        let reply = try await camera.file(42)
+        let entry = try XCTUnwrap(reply)
+        XCTAssertEqual(entry.partial.pathExtension, "nef")
+        XCTAssertTrue(TransferFormat.raw.includes(entry))
+        XCTAssertFalse(TransferFormat.rendered.includes(entry))
+        try FileManager.default.createDirectory(at: Paths.cache, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: entry.partial) }
+        for run in 1...3 {
+            try? FileManager.default.removeItem(at: entry.partial)
+            let log = ProgressLog()
+            let start = ContinuousClock.now
+            let received = try await camera.download(entry) { n in await log.append(n) }
+            let elapsed = ContinuousClock.now - start
+            let positions = await log.all
+            if bytes.count == 27_501_049 { XCTAssertLessThan(positions.count - 1, 14) }
+            print("PTP BENCH", run, "bytes", bytes.count, "blocks", positions.count - 1, "elapsed", elapsed)
+            XCTAssertEqual(try Data(contentsOf: received), bytes)
+        }
+        let resumePosition = 2_090_122
+        try bytes.prefix(resumePosition).write(to: entry.partial)
+        let progress = ProgressLog()
+        let result = try await camera.download(entry) { n in await progress.append(n) }
+        let marks = await progress.all
+        XCTAssertEqual(marks.first, resumePosition)
+        XCTAssertEqual(marks.last, bytes.count)
+        XCTAssertGreaterThan(marks.count, 2)
+        XCTAssertEqual(try Data(contentsOf: result), bytes)
+        if FileManager.default.fileExists(atPath: url.path) {
+            let shot = try await ImportWorker.shared.stage(result, name: entry.name, origin: .camera, date: entry.date)
+            defer { try? FileManager.default.removeItem(at: shot.original) }
+            XCTAssertTrue(shot.raw)
+            XCTAssertEqual(shot.ext, "nef")
+            XCTAssertEqual(shot.profile?.mode, RAWProfile.inspect(url).mode)
+            XCTAssertTrue(FileManager.default.contentsEqual(atPath: url.path, andPath: shot.original.path))
+            print("After network handoff", shot.profile?.mode.rawValue ?? "missing")
+        }
+        let receivedEvents = await events.all
+        XCTAssertEqual(receivedEvents, [42])
+        await camera.end()
+    }
+}
+
+private actor ProgressLog {
+    private(set) var all: [Int] = []
+    func append(_ n: Int) { all.append(n) }
+}
