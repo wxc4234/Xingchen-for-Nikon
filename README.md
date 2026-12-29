@@ -1,6 +1,10 @@
-# 星辰 · Xingchen
+# 星辰 · 尼康传图与 NEF 修图 | Xingchen for Nikon
 
-面向 Nikon Z50II 的 iOS 和 Android 原生摄影助手。从相机选片、导入 NEF 到调色和导出，照片与编辑记录都保存在手机上，无需注册或自建服务。
+**简体中文** · [English](README.en.md)
+
+Wireless photo transfer and NEF editing for the Nikon Z50II on iOS and Android.
+
+星辰是一款面向尼康 Z50II 的原生摄影助手。通过 Wi-Fi 批量传图，或从读卡器导入 RAW 原片，在手机上显影、调色并添加拍摄参数水印。照片和编辑记录保存在本机，无需注册或自建服务。
 
 [快速体验](#快速体验) · [iOS 开发说明](iOS/README.md) · [Android 开发说明](Android/README.md) · [许可范围](#许可范围)
 
@@ -30,13 +34,13 @@
 
 **连接提示**　先在手机系统里加入相机的 Wi-Fi，再回到星辰连接。批量传原片时请保持前台。蓝牙用于发现、重连和读取公开的设备信息，不支持通过蓝牙传原片、唤醒热点或完成 SnapBridge 专有配对。
 
-**验证范围**　已使用 [Z50II 公开样本](https://github.com/Himura2la/z50_2-raws)验证无损压缩、高效率★、高效率 NEF，并通过本地模拟相机测试忙碌重试、传输中断、恢复后原件一致性与换机拦截。真实 Z50II 的无线速度、固件兼容性、蓝牙稳定性和遥控能力仍待实机验证。建议保留存储卡上的原件。
+**验证范围**　已使用 [Z50II 公开样本](https://github.com/Himura2la/z50_2-raws) 验证无损压缩、高效率★、高效率 NEF，并通过本地模拟相机测试忙碌重试、传输中断、恢复后原件一致性与换机拦截。
 
 ## 从源码运行
 
 ```sh
-git clone https://github.com/wxc4234/Xingchen.git
-cd Xingchen
+git clone https://github.com/wxc4234/Xingchen-for-Nikon.git
+cd Xingchen-for-Nikon
 ```
 
 ### iOS 17 及以上
@@ -58,7 +62,7 @@ python3 tools/build.py
 
 ## 反馈问题
 
-请在 [Issues](https://github.com/wxc4234/Xingchen/issues) 中提供平台、系统版本、机型与固件、照片格式和复现步骤。遇到断线时请说明选片数量、在哪一步断开、能否恢复。请隐藏机身序列号、设备标识、热点名称、密码和照片定位信息。
+请在 [Issues](https://github.com/wxc4234/Xingchen-for-Nikon/issues) 中提供平台、系统版本、机型与固件、照片格式和复现步骤。遇到断线时请说明选片数量、在哪一步断开、能否恢复。请隐藏机身序列号、设备标识、热点名称、密码和照片定位信息。
 
 ## 许可范围
 

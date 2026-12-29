@@ -1,0 +1,107 @@
+# Xingchen for Nikon · Android
+
+[简体中文](README.md) · **English** · [Project overview](../README.en.md) · [iOS guide](../iOS/README.en.md)
+
+Xingchen (星辰) 1.0.0 runs on Android 10 or later. The app uses Java for the interface and camera connection, and C++ with LibRaw to develop NEF files. Its package name is `com.wxc.xingchen`.
+
+## Build the app
+
+Open the [Android project](.) in Android Studio or use the [direct build script](tools/build.py). The Gradle debug variant adds `.dev` to the application ID. The following instructions use the direct build, which produces a signed APK.
+
+| Tool | Version used |
+| --- | --- |
+| JDK | 17 |
+| Python | 3.10 or later |
+| Android SDK Platform | 36 |
+| Android SDK Build Tools | 36.0.0 |
+| Android NDK | 28.2.13676358 |
+| CMake | 3.22.1 with Ninja |
+| Android SDK Platform Tools | `adb` for installation and emulator tests |
+
+Set `ANDROID_HOME` to your Android SDK directory and put the JDK tools on `PATH`. From the repository root, run the following in a shell.
+
+```sh
+cd Android
+python3 tools/build.py
+```
+
+The output is `build/direct/Xingchen-1.0.0.apk`. The default build includes `arm64-v8a`, `armeabi-v7a` and `x86_64`. It checks the bundled LibRaw source archive, compiles the native libraries, aligns the APK for 16 KiB pages, signs it and verifies the result. For an ARM64-only build, run `python3 tools/build.py --abi arm64-v8a` instead.
+
+**Signing and updates.** The first direct build creates `.local/xingchen.p12` and `.local/password`. Back up both privately and keep them out of Git. Rebuilding from a clean checkout without these files generates a different signing key. Android requires the same signature for an in-place update. Removing the app also removes its local library and edits.
+
+## Import photos
+
+Try the [built-in samples and demo camera](../README.en.md#try-the-demo) or tap **导入照片 → 文件或读卡器** (Import photos → Files or card reader). You can also share photos to Xingchen from another app. Manual imports accept up to 150 files per selection and 180 MiB per file. The library detects duplicate files by content.
+
+### Connect and transfer
+
+1. [Join the Z50II Wi-Fi network](../README.en.md#connect-a-camera). Tap **连接相机** (Connect camera) and check the address. The default is `192.168.1.1`. Xingchen connects to a local IPv4 address without scanning your network.
+2. Open **相机相册** (Camera album). Tap photos to select them or press and hold for details. Select All applies to the loaded items. Tap **下载** (Download) to open the queue. The per-file limit for camera downloads is 160 MiB.
+3. Use **边拍边传** (Auto transfer) to receive new photos. The default filter accepts RAW files only. For the JPEG-only demo, select **全部** (All) or **JPEG / HEIF**.
+4. Open **遥控** (Remote) for live view, focus, shutter release, timer and camera settings. Arrows indicate editable settings. The camera mode determines which controls are available.
+
+Wi-Fi carries PTP/IP commands and events over two connections. Bluetooth is optional. Choose **查找蓝牙相机** (Find Bluetooth camera) for discovery and basic device information. The app requests nearby-device access on Android 12 or later. Android 10 and 11 require location permission and location services for scanning. Bluetooth does not transfer images, wake the hotspot or implement SnapBridge pairing.
+
+### Resume a batch
+
+Keep Xingchen in the foreground. Switching apps stops remote control and pauses segmented downloads after the current read. If Android closes the process, reopen the queue, reconnect to the same camera and tap **继续 / 重试** (Resume / Retry).
+
+After a Wi-Fi interruption, the app makes up to four reconnect attempts in 100 seconds. It checks the camera’s identity before resuming active jobs. With partial reads, the app adapts block sizes from 1 to 8 MiB and checks up to 16 KiB before the checkpoint. It restarts the current image if it cannot verify the checkpoint or the camera only supports whole-file reads.
+
+Downloads take priority over thumbnails and live view. A busy response can trigger retries for safe reads. Recovery does not repeat shutter, focus or settings commands. Manually disconnecting stops automatic reconnection.
+
+## Edit and export
+
+- Choose **RAW 显影** (RAW development) to adjust exposure, temperature, tint, noise reduction and highlight recovery. Moving a slider gives a quick preview. Release it for a fresh render. **机内色彩** (Camera colors) displays the JPEG preview embedded in the NEF.
+- Try the 19 filters or use **滤镜 → 我的** (Filters → My presets) to import a 3D `.cube` LUT with a grid size of 2–65, input range of 0–1 and size up to 25 MiB. The Nikon Imaging Cloud shortcut opens its website.
+- In **裁切 → 自由** (Crop → Free), drag a corner or edge to resize and drag inside to move the selection. **水印 → Nikon 参数水印** adds camera settings from each image. You can edit missing fields or choose a signature.
+- **图库** (Library) supports favorites, ratings, groups, filtering, batch edits and undoing the last batch. Applying a color recipe leaves each photo’s crop, RAW settings and manual camera details intact.
+
+Open **保存与分享** (Save & Share) to export.
+
+| Format | Folder | What it contains |
+| --- | --- | --- |
+| JPEG or PNG | `Pictures/星辰` | A rendered photo with edits, crop, frame and watermark. JPEG can include shooting settings and date without copying GPS data. |
+| Original (原件) | `Download/星辰` | An unchanged file with its original metadata, which may include location. |
+| 16-bit RGB TIFF | `Download/星辰` | A full-frame RAW development using only the RAW panel settings. Use JPEG or PNG for filters, crops and watermarks. |
+
+You can also share through Android or explicitly upload to a chosen HTTPS WebDAV folder. The app does not save the WebDAV password in its preferences.
+
+## Tests
+
+Run these commands from `Android/`. [The transport test](tools/check_ptp.py) uses the production Java PTP code and a temporary local camera server. It exercises busy responses, partial and whole-file transfers, interrupted reads, checkpoint validation, switching cameras and sending the shutter command only once.
+
+```sh
+python3 tools/check_ptp.py
+```
+
+The default test uses synthetic data. For byte-for-byte comparisons, set `NEF_DIR` to the directory containing the [three public NEF files](../README.en.md#nef-test-files) and run `python3 tools/check_ptp.py "$NEF_DIR"`.
+
+To use the Android Emulator with a local camera, run `python3 tools/camera_fixture.py "$NEF_DIR"` on the host. Enter `10.0.2.2` as the camera address in the emulator only. The [fixture](tools/camera_fixture.py) listens on the host loopback interface. Stop it with Ctrl+C.
+
+### Test RAW processing in an emulator
+
+The [instrumentation suite](app/src/androidTest/java/com/wxc/xingchen/QualityCheck.java) writes sample images to the test library. Use a dedicated emulator and the direct APK built above. Set `ANDROID_SERIAL` to the emulator’s serial from `adb devices` and `NEF_DIR` to the sample directory.
+
+```sh
+(
+    set -eu
+    : "${ANDROID_SERIAL:?Select a test emulator}"
+    : "${NEF_DIR:?Set NEF_DIR to the Z50II sample directory}"
+    test "$(adb -s "$ANDROID_SERIAL" shell getprop ro.kernel.qemu | tr -d '\r')" = 1
+    python3 tools/check_android.py
+    adb -s "$ANDROID_SERIAL" install -r build/direct/Xingchen-1.0.0.apk
+    adb -s "$ANDROID_SERIAL" install -r build/direct/qa/signed.apk
+    target=/sdcard/Android/data/com.wxc.xingchen/files/fixtures
+    adb -s "$ANDROID_SERIAL" shell mkdir -p "$target"
+    adb -s "$ANDROID_SERIAL" push \
+        "$NEF_DIR/DSC_0060_DX_Lossless.NEF" \
+        "$NEF_DIR/DSC_0061_DX_HE_Star.NEF" \
+        "$NEF_DIR/DSC_0062_DX_HE.NEF" "$target/"
+    adb -s "$ANDROID_SERIAL" shell am instrument -w com.wxc.xingchen.qa/com.wxc.xingchen.QualityCheck
+)
+```
+
+Look for `PASS` in the output. The suite covers the three NEF compression modes, original file integrity, 16-bit TIFF, filters, reversible enhancement, free cropping and all nine watermark styles. It has run on an Android 16 ARM64 emulator.
+
+[Project license](../LICENSE) · [LibRaw, fonts and other notices](../THIRD_PARTY_NOTICES.en.md)

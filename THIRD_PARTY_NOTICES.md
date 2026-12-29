@@ -1,5 +1,7 @@
 # 第三方组件与素材
 
+**简体中文** · [English](THIRD_PARTY_NOTICES.en.md) · [项目首页](README.md)
+
 仓库根目录的 [MITNC-1.0](LICENSE) 仅适用于本项目有权授权的原创部分。下列材料保留原有版权声明及许可，项目的排除条款不适用于这些第三方材料。
 
 ## LibRaw

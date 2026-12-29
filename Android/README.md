@@ -1,4 +1,6 @@
-# 星辰 Android
+# 星辰 · 尼康传图与修图助手（Android）
+
+**简体中文** · [English](README.en.md) · [项目首页](../README.md)
 
 面向尼康 Z50II 的个人选片与修图工具。安装包版本为 1.0.0，包名为 `com.wxc.xingchen`，最低 Android 10。通用包包含 arm64-v8a、armeabi-v7a 和 x86_64。安卓安装包独立签名，不依赖 Apple 开发者账号或 Mac 续签。iOS 与 Android 的图库和编辑历史各自存放在本机。
 
@@ -57,7 +59,7 @@ adb -s "$ANDROID_SERIAL" push "$NEF_DIR"/*.NEF /sdcard/Android/data/com.wxc.xing
 adb -s "$ANDROID_SERIAL" shell am instrument -w com.wxc.xingchen.qa/com.wxc.xingchen.QualityCheck
 ```
 
-检查输出末行是否为 `PASS`。在 Android 16 ARM64 模拟器上用公开 Z50II 样本验证。模拟器使用本机相机服务，真实 Z50II、实体安卓手机、不同厂商的后台策略、蓝牙广播和机身固件兼容性仍需接机核验。
+检查输出末行是否为 `PASS`。上述检查已在 Android 16 ARM64 模拟器上使用公开 Z50II 样本和本机模拟相机完成。
 
 ## 第三方与素材
 
