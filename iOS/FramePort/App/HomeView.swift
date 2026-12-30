@@ -106,14 +106,14 @@ struct HomeView: View {
                     Text(camera.simulated ? "Nikon Z50II" : camera.info?.model ?? "Nikon Z50II")
                         .font(.system(size: 24, weight: .bold, design: .rounded))
                         .lineLimit(1).minimumScaleFactor(0.68)
-                    Text(camera.simulated ? "使用内置样片" : camera.online ? "Wi-Fi 已连接" : ble.connected != nil ? "蓝牙已连 · 等待 Wi-Fi" : "Wi-Fi  ·  蓝牙")
+                    Text(camera.simulated ? "使用内置样片" : camera.online ? (camera.usingRouter ? "路由器 · STA" : "Wi-Fi 已连接") : camera.quickRouter ? "已记住路由器连接" : camera.savedSSID != nil ? "已记住相机 Wi-Fi" : ble.connected != nil ? "蓝牙已连 · 等待 Wi-Fi" : "Wi-Fi  ·  蓝牙")
                         .font(.system(size: 12, weight: .medium)).foregroundStyle(Color.subtle)
                 }
                 Spacer(minLength: 0)
-                Button { if camera.online { routes.tab = .card } else { routes.connect() } } label: {
+                Button { if camera.online { routes.tab = .card } else { routes.quickConnect(camera) } } label: {
                     HStack(spacing: 7) {
                         Image(systemName: camera.online ? "sdcard" : "link")
-                        Text(camera.online ? "选片传图" : "连接相机")
+                        Text(camera.online ? "选片传图" : camera.connecting ? "查看连接" : camera.hasQuickConnect ? "一键连接" : "连接相机")
                     }
                 }.buttonStyle(GoldButton(compact: true)).accessibilityIdentifier("connect-camera")
             }.padding(.top, 12)

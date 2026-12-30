@@ -13,7 +13,7 @@ struct FramePortApp: App {
     init() {
         let library = Library()
         _library = StateObject(wrappedValue: library)
-        _camera = StateObject(wrappedValue: CameraStore(library: library, queueURL: Paths.root.appending(path: "queue.json")))
+        _camera = StateObject(wrappedValue: CameraStore(library: library, queueURL: Paths.root.appending(path: "queue.json"), wifi: SystemCameraWiFi()))
     }
 
     var body: some Scene {
@@ -56,6 +56,11 @@ final class Routes: ObservableObject {
     @Published var files = false
 
     func connect() { panel = .connect }
+
+    func quickConnect(_ camera: CameraStore) {
+        camera.quickConnect()
+        panel = .connect
+    }
 }
 
 struct RootView: View {
@@ -65,6 +70,7 @@ struct RootView: View {
     @EnvironmentObject private var routes: Routes
     @Environment(\.scenePhase) private var phase
     @State private var picked = [PhotosPickerItem]()
+    @State private var sourceOptions = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -96,11 +102,22 @@ struct RootView: View {
             routes.tab = .library
             library.load(files: [url])
         }
-        .confirmationDialog("从哪里导入？", isPresented: $routes.showSources, titleVisibility: .visible) {
+        // 让 SwiftUI 自行收起菜单，不在菜单更新期间向整个页面树发布跳转状态。
+        .onChange(of: routes.showSources) { _, present in
+            guard present else { return }
+            routes.showSources = false
+            sourceOptions = true
+        }
+        .confirmationDialog("从哪里导入？", isPresented: $sourceOptions, titleVisibility: .visible) {
             Button("从系统照片选择") { routes.picker = true }
             Button("从文件或读卡器导入") { routes.files = true }
-            Button("从相机选择") { routes.tab = .card; if !camera.online { routes.connect() } }
-            Button("体验 \(Demo.allCases.count) 张内置样片") { routes.tab = .library; library.load(samples: Demo.allCases) }
+            Button("从相机选择") { routes.tab = .card; if !camera.online { routes.quickConnect(camera) } }
+            Button("体验 \(Demo.allCases.count) 张内置样片") {
+                Task { @MainActor in
+                    routes.tab = .library
+                    library.load(samples: Demo.allCases)
+                }
+            }
             Button("取消", role: .cancel) {}
         }
         .photosPicker(isPresented: $routes.picker, selection: $picked, maxSelectionCount: 100,
@@ -152,6 +169,9 @@ struct RootView: View {
                     }.padding(32).panel()
                 }
             }
+        }
+        .task {
+            if library.editor == nil && library.progress == nil { camera.connectAtLaunch() }
         }
         .onChange(of: phase) { _, state in
             guard state != .inactive else { return }

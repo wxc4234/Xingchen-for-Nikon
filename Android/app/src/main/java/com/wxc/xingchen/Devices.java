@@ -16,7 +16,10 @@ final class Devices extends Ui {
     private boolean gridOn;
     private final Set<String> picked=new LinkedHashSet<>();
     private List<Ptp.Photo> visible=new ArrayList<>();
-    private GridView grid;
+    private AlbumGrid grid;
+    private boolean selecting;
+    private TextView albumEmpty;
+    private final Runnable sharpenVisible=this::sharpenVisible;
     private LinearLayout albumTop,albumActions;
     private Sheet bleSheet;
     private TextView bleNote;
@@ -31,26 +34,114 @@ final class Devices extends Ui {
 
     Devices(MainActivity activity) { super(activity);camera=a.camera; }
     void reset() {
-        grid=null;scene=null;guideLines=null;showFormat=0;picked.clear();cancelTimer();
+        grid=null;scene=null;guideLines=null;showFormat=0;picked.clear();selecting=false;cancelTimer();
+        if(a.viewer!=null&&a.viewer.camera()) a.viewer.close();
     }
     void connect() { connectTo(a.tab==3?0:a.tab); }
+    void connectionOptions() { showOptions(a.tab==3?0:a.tab); }
     void connectTo(int target) {
+        next=target;
+        if(camera.canRestore()) {camera.retryAfterWake();return;}
+        if(camera.hasQuickConnect()&&!camera.online&&!camera.connecting) {camera.quick(target);return;}
+        showOptions(target);
+    }
+
+    private void showOptions(int target) {
         next=target;
         if(camera.online||camera.connecting) {
             Sheet s=new Sheet(camera.connecting?"正在连接相机":camera.model());
-            s.info(camera.recovering()?camera.error:camera.connecting?"请留意相机屏幕。如有配对提示，请在机身上确认。":camera.status()+"\n"+camera.summary());
+            s.info(camera.connecting?camera.error:camera.status()+"\n"+camera.summary());
             if(camera.online) {
+                if(!camera.timing.isEmpty()&&!camera.demo) s.info(camera.timing);
                 s.option("photos","相机选片",null,()->a.show(1));
                 s.option("focus","遥控拍摄",null,()->a.show(2));
                 s.option("bolt","边拍边传",null,this::autoTransfer);
+            } else if(camera.waitingForWiFi()) {
+                s.info("保持星辰在前台，等待热点恢复。若系统有提示，请允许加入相机网络。");
+                s.option("wifi","已唤醒，立即重试",null,camera::retryAfterWake);
             }
             s.option("close",camera.connecting?"取消连接":"断开连接","保留已下载的照片",camera::disconnect);
             s.show();return;
         }
         Sheet sheet=new Sheet("连接 Nikon Z50II");
-        sheet.info("先打开相机的 Wi-Fi 热点，再让手机加入该网络。若系统提示没有互联网，选择保持连接。");
-        sheet.option("wifi","选择相机 Wi-Fi","打开系统无线网络设置，连接后回到星辰",this::settingsWifi);
-        sheet.head("相机 IP 地址");
+        if(camera.savedName()!=null) {
+            sheet.info("已记住 "+camera.savedName());
+            sheet.main("一键连接",()->camera.useSaved(target));
+            gap(sheet.body,12);
+            sheet.option("wifi","更换相机或修改密码",null,()->networkForm(target));
+            sheet.option("close","忘记网络","只移除星辰记住的密码和网络名",()->confirm("忘记相机网络？","图库和传输记录会保留。","忘记网络",camera::forgetNetwork));
+        } else {
+            sheet.info("首次请在机身打开「网络菜单 → 连接至智能设备 → Wi-Fi 连接（AP mode）→ 建立 Wi-Fi 连接」。");
+            sheet.main("加入并记住相机 Wi-Fi",()->networkForm(target));
+            gap(sheet.body,12);
+        }
+        sheet.option("wifi","路由器 STA",camera.routerAddress()==null?"手机和相机在同一 Wi-Fi 下，保持手机联网":"上次连接 "+camera.routerAddress(),()->router(target));
+        sheet.option("camera","已连相机 Wi-Fi，直接连接","使用当前 Wi-Fi 或修改机身 IP",()->currentNetwork(target));
+        sheet.option("info","让相机自动开 Wi-Fi","开启「Wi-Fi 始终开启」，待机后半按快门即可恢复热点",this::guide);
+        sheet.option("bt","查找蓝牙相机","传原片无需先配对蓝牙",this::bluetooth);
+        sheet.option("camera","体验演示相机","使用内置样片，不访问真实机身",()->camera.demo(target));
+        sheet.show();
+    }
+
+    private void networkForm(int target) {
+        Sheet sheet=new Sheet("核对相机网络");
+        sheet.info("输入机身 Wi-Fi 页面上的网络名称和密码，允许 Android 连接。下次直接在首页点「一键连接」。");
+        EditText ssid=sheet.input("网络名称（SSID）",camera.savedName()==null?"":camera.savedName());
+        int type=android.text.InputType.TYPE_CLASS_TEXT;
+        ssid.setInputType(type|android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        EditText pass=sheet.input("Wi-Fi 密码","");
+        pass.setInputType(type|android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        pass.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
+        pass.setSaveEnabled(false);
+        pass.setImeOptions(android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
+        sheet.toggle("显示密码",false,show->{
+            pass.setTransformationMethod(show?null:android.text.method.PasswordTransformationMethod.getInstance());
+            pass.setSelection(pass.length());
+        });
+        CheckBox remember=sheet.toggle("记住这台相机",true,b->{});
+        sheet.info("仅在连接成功后加密保存在本机。"+(android.os.Build.VERSION.SDK_INT>=33?
+            "系统可能请求附近设备权限。":"当前系统需开启定位服务并允许精确位置才能连接附近设备，星辰不记录位置。"));
+        EditText address=sheet.input("相机 IP 地址",camera.savedAddress());
+        address.setInputType(android.text.InputType.TYPE_CLASS_PHONE);
+        address.setVisibility(View.GONE);
+        TextView toggle=fill(sheet.body,link("自定义机身地址",()->address.setVisibility(address.getVisibility()==View.GONE?View.VISIBLE:View.GONE)),38);
+        toggle.setTextSize(13);
+        TextView go=fill(sheet.body,button("加入热点并连接",true,()->{}),49);
+        go.setOnClickListener(v->{
+            CameraHotspot.Profile profile=new CameraHotspot.Profile(ssid.getText().toString(),pass.getText().toString(),address.getText().toString().trim());
+            String issue=profile.validation();
+            if(issue!=null) {
+                if(issue.contains("IPv4")) { address.setVisibility(View.VISIBLE); address.setError(issue); }
+                else (issue.contains("密码")?pass:ssid).setError(issue);
+                return;
+            }
+            pass.setText("");
+            sheet.close();
+            camera.join(profile,remember.isChecked(),target);
+        });
+        fill(sheet.body,link("改用当前 Wi-Fi 或指定 IP",()->{sheet.close();currentNetwork(target);}),46);
+        sheet.dialog.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        sheet.show();
+    }
+
+    private void router(int target) {
+        Sheet sheet=new Sheet("路由器 STA");
+        sheet.info("在机身「连接至智能设备 → Wi-Fi 连接（STA mode）→ 创建配置文件」加入手机所在的 Wi-Fi，自动获取 IP。在下方填入机身地址。");
+        EditText ip=sheet.input("相机的局域网 IPv4 地址",camera.routerAddress()==null?"":camera.routerAddress());
+        ip.setInputType(android.text.InputType.TYPE_CLASS_PHONE);
+        TextView go=fill(sheet.body,button("连接并记住地址",true,()->{}),48);
+        go.setOnClickListener(v->{
+            String host=ip.getText().toString().trim();
+            try { CameraLink.privateIp(host); } catch(IOException ex) {ip.setError(ex.getMessage());return;}
+            sheet.close();camera.connectRouter(host,target);
+        });
+        if(camera.routerAddress()!=null) fill(sheet.body,link("忘记路由器连接",()->{sheet.close();camera.forgetRouter();}),45);
+        sheet.show();
+    }
+
+    private void currentNetwork(int target) {
+        Sheet sheet=new Sheet("使用当前 Wi-Fi");
+        sheet.info("手机已加入相机热点时可直接连接。同一路由器下可填写机身的 IPv4 地址。");
         EditText ip=sheet.input("例如 192.168.1.1",a.preferences.getString("camera-ip","192.168.1.1"));
         ip.setInputType(android.text.InputType.TYPE_CLASS_PHONE);
         TextView go=fill(sheet.body,button("连接相机",true,()->{}),48);
@@ -60,38 +151,54 @@ final class Devices extends Ui {
             catch(IOException ex) {ip.setError(ex.getMessage());return;}
             sheet.close();camera.connect(address,target);
         });
-        gap(sheet.body,14);
-        sheet.option("bt","查找蓝牙相机","蓝牙发现和基础连接，传原片请使用 Wi-Fi",this::bluetooth);
-        sheet.option("info","连接指南","机身菜单与常见连接问题",this::guide);
-        sheet.option("camera","体验演示相机","使用内置样片，不访问真实机身",()->camera.demo(target));
+        gap(sheet.body,12);
+        sheet.option("wifi","在系统设置里选择网络","回到星辰后尝试连接",()->settingsWifi(ip.getText().toString().trim()));
         sheet.show();
     }
-    private void settingsWifi() {
-        try {a.startActivity(new Intent(Settings.Panel.ACTION_WIFI));}
-        catch(ActivityNotFoundException ex) { settings(Settings.ACTION_WIFI_SETTINGS); }
+
+    private String settingsAddress;
+    private void settingsWifi(String address) {
+        settingsAddress=address;
+        try {a.startActivityForResult(new Intent(Settings.Panel.ACTION_WIFI),MainActivity.WIFI_SETTINGS);}
+        catch(ActivityNotFoundException ex) {
+            try {a.startActivityForResult(new Intent(Settings.ACTION_WIFI_SETTINGS),MainActivity.WIFI_SETTINGS);}
+            catch(ActivityNotFoundException ignored) {settingsAddress=null;a.toast("请手动打开系统设置");}
+        }
     }
+
+    void returnFromWifi() {
+        String address=settingsAddress;
+        settingsAddress=null;
+        if(address!=null&&!camera.online&&!camera.connecting) camera.connect(address,next);
+    }
+
     private void settings(String action) {
         try {a.startActivity(new Intent(action));}
         catch(ActivityNotFoundException ex) {a.toast("请手动打开系统设置");}
     }
+
     void guide() {
-        Sheet s=new Sheet("连接指南");
-        s.head("1  在机身上开启 Wi-Fi");
-        s.info("进入相机网络菜单，选择连接至智能设备，开启 Wi-Fi 连接。菜单名称随固件变化，以机身显示的网络名称、密码和 IP 为准。");
-        s.head("2  让手机加入同一网络");
-        s.info("手机加入相机热点，保持连接。退出 SnapBridge 等占用相机的应用。填入相机 IP 后连接，按机身提示确认。");
-        s.head("3  查看可用功能");
-        s.info("星辰通过 PTP/IP 读取相机开放的指令。机身若要求专有配对流程，或当前模式只开放部分功能，可使用读卡器直接导入 NEF。");
-        s.head("蓝牙的作用");
-        s.info("用于发现设备和建立 BLE 连接。只读取机身公开的机型和电量，不会代替官方配对。拍摄时让星辰停留在前台，避免传输或取景暂停。");
-        s.main("去连接",this::connect);s.show();
+        Sheet s=new Sheet("让相机自动开 Wi-Fi");
+        s.head("1  开机自动开启热点");
+        s.info("Z50II C 固件 1.10 起，在「网络菜单 → 连接至智能设备 → Wi-Fi 连接（AP mode）→ Wi-Fi 始终开启」选择 ON。");
+        s.head("2  首次加入并记住网络");
+        s.info("首次在星辰填入机身的网络名称和密码，允许系统连接。之后点首页「一键连接」。传图无需先连接蓝牙。");
+        s.head("3  延长待机时间");
+        s.info("大批传图时在「自定义设定菜单 → c3 电源关闭延迟 → 待机定时器」选择较长的时间，耗电会增加。");
+        s.head("4  待机后半按快门");
+        s.info("待机时机身会停发 Wi-Fi。半按快门唤醒后，让星辰保持前台等待重连，并按系统提示确认。");
+        s.main("连接设置",this::connectionOptions);s.show();
     }
+
     void connectionFailure(String reason) {
         Sheet s=new Sheet("相机未连接");
         s.info(reason);
-        s.main("重新连接",()->connectTo(next));
+        s.main(camera.canRestore()?"重新连接并恢复传图":"连接设置",()->{
+            if(camera.canRestore()) camera.retryAfterWake();else showOptions(next);
+        });
         gap(s.body,14);
-        s.option("wifi","检查无线网络",null,this::settingsWifi);
+        s.option("wifi","核对相机网络和密码",null,()->networkForm(next));
+        s.option("camera","使用当前 Wi-Fi",null,()->currentNetwork(next));
         s.option("info","查看连接指南",null,this::guide);
         s.option("folder","改用文件或读卡器",null,()->a.picker(true,false));s.show();
     }
@@ -159,6 +266,7 @@ final class Devices extends Ui {
             });
         } else {
             if(camera.demo) s.info("演示相机只生成 JPEG。选择「仅 RAW」时没有新照片符合条件。");
+            if(camera.canRememberReceiver()) s.toggle("下次连上这台相机自动接收新照片",camera.rememberReceiver(),camera::rememberReceiver);
             s.main(camera.automatic?"更新接收格式":"开启边拍边传",()->camera.automatic(true,choice[0]));
             if(camera.automatic) fill(s.body,link("关闭边拍边传",()->{ s.close();camera.automatic(false,choice[0]); }),47);
         }
@@ -171,12 +279,13 @@ final class Devices extends Ui {
         LinearLayout content=put(page,col(),M,0,1);
         content.setGravity(CENTER);pad(content,25,12);
         put(content,glyph(tab==1?"card":"focus",GOLD,48),68,77);
-        fill(content,centered(camera.recovering()?camera.error:camera.connecting?"正在连接…":"尚未连接相机",21,FG,true),44);
+        fill(content,centered(camera.connecting?camera.error:"尚未连接相机",camera.connecting?16:21,FG,true),58);
         fill(content,hint(tab==1?"连上 Wi-Fi 后，在这里浏览和下载原片。":"连上相机后调节参数、实时取景并远程拍摄。"),W);
         gap(content,25);
         put(content,button(camera.connecting?"取消连接":"连接相机",true,()->{
             if(camera.connecting) camera.disconnect(); else connectTo(tab);
         }),196,49);
+        if(camera.waitingForWiFi()) put(content,link("已唤醒，立即重试",camera::retryAfterWake),W,50);
         if(!camera.connecting) put(content,link("体验演示相机",()->camera.demo(tab)),W,50);
         return page;
     }
@@ -189,80 +298,164 @@ final class Devices extends Ui {
         LinearLayout filter=scrollRow(page,50,14);
         for(int i=0;i<3;i++) {
             int k=i;
-            put(filter,chip(CameraLink.FORMATS[i],i==showFormat,()->{showFormat=k;picked.clear();grid=null;a.show(1);}),W,34);
+            put(filter,chip(CameraLink.FORMATS[i],i==showFormat,()->{
+                showFormat=k;picked.clear();selecting=false;grid=null;a.show(1);
+            }),W,34);
             gap(filter,8);
         }
         FrameLayout middle=put(page,new FrameLayout(a),M,0,1);
-        grid=layer(middle,new GridView(a),M,M,CENTER);
+        grid=layer(middle,new AlbumGrid(a),M,M,CENTER);
         grid.setNumColumns(3); grid.setHorizontalSpacing(dp(4));grid.setVerticalSpacing(dp(4));
         pad(grid,10,6);grid.setSelector(new ColorDrawable(0));
         visible=new ArrayList<>();
-        for(Ptp.Photo p:camera.photos) if(p.matches(showFormat)) visible.add(p);
-        if(visible.isEmpty()) {
-            TextView empty=layer(middle,hint(camera.loading?"正在读取相机相册…":camera.demo&&showFormat==1?"演示机仅有 JPEG，试试从读卡器导入 NEF":"暂无符合条件的照片"),M,W,CENTER);
-            pad(empty,18,10);
-        }
+        albumEmpty=layer(middle,hint(""),M,W,CENTER);pad(albumEmpty,18,10);
         grid.setAdapter(new BaseAdapter(){
             public int getCount(){return visible.size();}
             public Ptp.Photo getItem(int i){return visible.get(i);}
-            public long getItemId(int i){return i;}
+            public long getItemId(int i){return getItem(i).id;}
+            public boolean hasStableIds(){return true;}
             public View getView(int i,View recycled,ViewGroup p) {
                 Ptp.Photo photo=getItem(i);
-                FrameLayout box=a.hub.tile(Math.max(dp(80),grid.getColumnWidth()),photo.ext,true,picked.contains(photo.key));
-                box.setContentDescription(photo.name);
+                FrameLayout box=a.hub.tile(Math.max(dp(80),grid.getColumnWidth()),photo.ext,selecting,picked.contains(photo.key));
+                box.setContentDescription(photo.name+(picked.contains(photo.key)?" 已选择":""));
                 ImageView image=(ImageView)box.getChildAt(0);
-                if(photo.sample>=0&&photo.id>4) a.art(image,photo.key,()->Engine.bitmap(camera.captured(photo),null,410));
-                else if(photo.sample>=0) a.asset(image,Shot.SAMPLES[photo.sample],4);
-                else if(photo.thumb!=null) a.art(image,photo.key,()->Engine.bitmap(null,photo.thumb,410));
-                else layer(box,glyph("image",MUTED,30),41,41,CENTER);
+                if(photo.sample>=0&&photo.id>4) a.art(image,photo.key,()->Engine.bitmap(camera.captured(photo),null,550));
+                else if(photo.sample>=0) a.asset(image,Shot.SAMPLES[photo.sample],2);
+                else if(photo.thumb!=null) {
+                    byte[] small=photo.thumb;
+                    a.art(image,photo.key+":"+small.length,()->Engine.bitmap(null,small,620));
+                }
                 TextView caption=layer(box,centered(a.library.remote(photo.key)==null?photo.name:"✓ 已导入",10.5f,FG,true),M,25,BOTTOM);
                 caption.setBackgroundColor(0x95000000);
                 return box;
             }
         });
-        grid.setOnItemClickListener((p,v,i,id)->{
-            String key=visible.get(i).key;if(!picked.remove(key)) picked.add(key);
-            a.hub.selectionMark((FrameLayout)v,picked.contains(key));albumBars();
+        grid.bind(picked,i->visible.get(i).key,()->selecting,()->{
+            for(int n=0;n<grid.getChildCount();n++) {
+                int pos=grid.getFirstVisiblePosition()+n;
+                if(pos>=visible.size()) break;
+                FrameLayout cell=(FrameLayout)grid.getChildAt(n);
+                Ptp.Photo item=visible.get(pos);
+                boolean checked=picked.contains(item.key);
+                if(!Boolean.valueOf(checked).equals(cell.getTag())) {
+                    a.hub.selectionMark(cell,checked);
+                    cell.setContentDescription(item.name+(checked?" 已选择":""));
+                }
+            }
+            albumBars();
         });
-        grid.setOnItemLongClickListener((p,v,i,id)->{ fileInfo(visible.get(i));return true; });
-        grid.setSelection(position);
+        grid.setOnItemClickListener((p,v,i,id)->{
+            if(!selecting) {inspect(i);return;}
+            Ptp.Photo item=visible.get(i);
+            String key=item.key;if(!picked.remove(key)) picked.add(key);
+            a.hub.selectionMark((FrameLayout)v,picked.contains(key));
+            v.setContentDescription(item.name+(picked.contains(key)?" 已选择":""));albumBars();
+        });
+        grid.setOnItemLongClickListener((p,v,i,id)->{ inspect(i);return true; });
         albumActions=fill(page,col(),W);
-        albumBars();return page;
+        updateAlbums();
+        grid.setSelection(position);
+        grid.setOnScrollListener(new AbsListView.OnScrollListener(){
+            public void onScrollStateChanged(AbsListView view,int state) {
+                if(view!=grid) return;
+                camera.cancelTiles();
+                if(state==SCROLL_STATE_IDLE) scheduleGrid();
+            }
+            public void onScroll(AbsListView view,int first,int count,int total) {
+                if(view==grid&&first+count+9>=total) view.post(Devices.this::nearEnd);
+            }
+        });
+        return page;
     }
-    private void fileInfo(Ptp.Photo photo) {
-        Sheet s=new Sheet(photo.name);
-        ImageView v=fill(s.body,new ImageView(a),220);
-        if(photo.sample>=0&&photo.id>4) a.art(v,photo.key,()->Engine.bitmap(camera.captured(photo),null,840));
-        else if(photo.sample>=0) a.asset(v,Shot.SAMPLES[photo.sample],2);
-        else if(photo.thumb!=null) a.art(v,photo.key,()->Engine.bitmap(null,photo.thumb,410));
-        s.info(String.format(Locale.CHINA,"%s  ·  %.1f MB   %s",photo.ext,photo.length/1000000.0,photo.date));
-        Shot local=a.library.remote(photo.key);
-        if(local!=null) s.main("打开图库照片",()->a.open(local));
-        else s.main("下载原件",()->{camera.add(Collections.singletonList(photo));queue();});
-        s.show();
+
+    boolean refreshAlbum() {
+        if(grid==null||!grid.isAttachedToWindow()) return false;
+        updateAlbums();
+        return true;
     }
-    boolean selecting() {return !picked.isEmpty();}
-    void clearSelection() {picked.clear();if(grid!=null && a.tab==1)a.show(1);}
+    private void updateAlbums() {
+        // 增量刷新原 GridView；不能在到达分页边界时重建页面并打断手指正在进行的选择。
+        List<Ptp.Photo> latest=new ArrayList<>();
+        for(Ptp.Photo p:camera.photos) if(p.matches(showFormat)) latest.add(p);
+        if(!visible.equals(latest)) {
+            visible.clear();visible.addAll(latest);
+            ((BaseAdapter)grid.getAdapter()).notifyDataSetChanged();
+        }
+        albumEmpty.setVisibility(visible.isEmpty()?View.VISIBLE:View.GONE);
+        albumEmpty.setText(camera.loading?"正在读取相机相册…":camera.demo&&showFormat==1?"演示机仅有 JPEG，试试从读卡器导入 NEF":"暂无符合条件的照片");
+        albumBars();
+        if(a.viewer!=null&&a.viewer.camera()) a.viewer.updateList();
+        grid.post(this::nearEnd);scheduleGrid();
+    }
+    private void nearEnd() {
+        if(grid==null||!grid.isAttachedToWindow()||a.tab!=1||!camera.online||camera.loading||
+            camera.working||!camera.more()||!camera.error.isEmpty()||a.viewer!=null) return;
+        if(visible.isEmpty()||grid.getLastVisiblePosition()+10>=visible.size()) camera.morePhotos();
+    }
+    private void scheduleGrid() {
+        a.main.removeCallbacks(sharpenVisible);
+        a.main.postDelayed(sharpenVisible,170);
+    }
+    private void sharpenVisible() {
+        if(grid==null||!grid.isAttachedToWindow()||a.tab!=1||!camera.online||camera.demo||
+            camera.working||camera.loading||a.viewer!=null) return;
+        camera.cancelTiles();
+        for(int i=grid.getFirstVisiblePosition();i>=0&&i<=grid.getLastVisiblePosition()&&i<visible.size();i++) {
+            Ptp.Photo file=visible.get(i);
+            final int pos=i;
+            camera.sharpen(file,data->{
+                if(grid==null||pos>=visible.size()||visible.get(pos)!=file||data==file.thumb) return;
+                file.thumb=data;
+                View child=grid.getChildAt(pos-grid.getFirstVisiblePosition());
+                if(child instanceof FrameLayout) {
+                    ImageView image=(ImageView)((FrameLayout)child).getChildAt(0);
+                    a.art(image,file.key+":"+data.length,()->Engine.bitmap(null,data,620));
+                }
+            });
+        }
+    }
+    private void inspect(int i) {
+        if(i<0||i>=visible.size()) return;
+        camera.cancelTiles();
+        new AlbumLightbox(a,null,visible,picked,i,()->{
+            if(grid==null||!camera.online) return;
+            if(!picked.isEmpty()) selecting=true;
+            ((BaseAdapter)grid.getAdapter()).notifyDataSetChanged();
+            updateAlbums();
+        },photo->{camera.add(Collections.singletonList(photo));queue();});
+    }
+
+    boolean selecting() {return selecting;}
+    void clearSelection() {
+        picked.clear();selecting=false;
+        if(grid!=null&&a.tab==1) {((BaseAdapter)grid.getAdapter()).notifyDataSetChanged();albumBars();}
+    }
     private void albumBars() {
         albumTop.removeAllViews();albumActions.removeAllViews();
-        LinearLayout top=fill(albumTop,header(camera.demo?"演示相册":"相机相册"),56);
-        put(top,icon("refresh","刷新相机相册",FG,false,()->{ picked.clear();camera.refresh();a.show(1); }),42,44);
+        LinearLayout top=fill(albumTop,header(selecting?"已选 "+picked.size()+" 张":camera.demo?"演示相册":"相机相册"),56);
+        put(top,link(selecting?"取消":"选择",()->{
+            if(selecting) clearSelection();
+            else {selecting=true;((BaseAdapter)grid.getAdapter()).notifyDataSetChanged();albumBars();}
+        }),W,44);
+        if(!selecting) put(top,icon("refresh","刷新相机相册",FG,false,()->{ picked.clear();camera.refresh(); }),42,44);
         put(top,icon("download","传输队列",FG,true,this::queue),38,38);
-        if(camera.more()||camera.loading) {
-            fill(albumActions,link(camera.loading?"正在读取…":"加载下一组",camera::morePhotos),37);
+        if(!selecting) {
+            String caption=camera.loading?"正在读取…  ·  "+visible.size()+" 张":"轻点看大图  ·  点「选择」后可滑动多选";
+            fill(albumActions,hint(caption),37);
+            return;
         }
         LinearLayout bar=fill(albumActions,row(),67);pad(bar,14,5,14,9);
         boolean all=!visible.isEmpty()&&picked.size()==visible.size();
-        put(bar,link(all?"取消全选":"全选",()->{
+        put(bar,link(all?"取消全选":camera.more()?"全选已加载":"全选",()->{
             picked.clear();if(!all) for(Ptp.Photo p:visible) picked.add(p.key);
             ((BaseAdapter)grid.getAdapter()).notifyDataSetChanged();albumBars();
-        }),79,44);
+        }),W,44);
         gap(bar,7);
-        flex(bar,button(picked.isEmpty()?"点选照片后下载":"下载 "+picked.size()+" 张原件",!picked.isEmpty(),()->{
-            if(picked.isEmpty()) {a.toast("点选照片，长按可查看详情");return;}
+        flex(bar,button(picked.isEmpty()?"横向滑动多选":"下载 "+picked.size()+" 张原件",!picked.isEmpty(),()->{
+            if(picked.isEmpty()) {a.toast("横向起划，停在边缘可以继续滚动");return;}
             List<Ptp.Photo> list=new ArrayList<>();
             for(Ptp.Photo p:visible) if(picked.contains(p.key)) list.add(p);
-            picked.clear();camera.add(list);a.show(1);queue();
+            clearSelection();camera.add(list);queue();
         }),47);
     }
 
@@ -280,7 +473,8 @@ final class Devices extends Ui {
             String brief="已完成 "+(camera.jobs.size()-waiting)+" / "+camera.jobs.size();
             LinearLayout header=fill(rows,row(),35);
             flex(header,label(brief,14,FG,true),35);
-            if(camera.recovering()) put(header,label(camera.error,14,GOLD,true),W,35);
+            if(camera.recovering()) fill(rows,hint(camera.error),W);
+            if(camera.waitingForWiFi()) fill(rows,link("已唤醒，立即重试",camera::retryAfterWake),46);
             LinearLayout manage=fill(rows,row(),52);
             if(camera.waiting()>0) {
                 boolean retry=camera.paused||!camera.working;

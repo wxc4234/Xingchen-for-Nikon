@@ -1,43 +1,84 @@
 import SwiftUI
-import NetworkExtension
+import PhotosUI
 
 struct ConnectView: View {
     @EnvironmentObject private var camera: CameraStore
     @EnvironmentObject private var ble: BluetoothLink
     @Environment(\.dismiss) private var dismiss
-    @State private var bluetooth: Bool
+    private enum Mode { case direct, router, bluetooth }
+    @State private var mode: Mode
+    @State private var routerIP = ""
+    @State private var directIP = "192.168.1.1"
+    @State private var opened = false
     @State private var advanced = false
     @State private var confirm = false
-    @State private var reconnect = false
     @Environment(\.scenePhase) private var phase
+    @State private var editingNetwork = false
+    @State private var returnFromSettings = false
     #if HOTSPOT
-    @AppStorage("cameraSSID") private var ssid = ""
-    @State private var password = ""
-    @State private var hotspotError: String?
+    @State private var draft = CameraNetworkDraft()
+    @State private var scanning = false
+    @State private var picture: PhotosPickerItem?
+    @State private var reading = false
+    @State private var reveal = false
+    @State private var remember = true
+    @State private var forget = false
+    @State private var scanIssue: String?
     #endif
 
-    init(useBluetooth: Bool) { _bluetooth = State(initialValue: useBluetooth) }
+    init(useBluetooth: Bool) { _mode = State(initialValue: useBluetooth ? .bluetooth : .direct) }
 
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
-                    Picker("连接方式", selection: $bluetooth) {
-                        Text("Wi-Fi 传图与遥控").tag(false)
-                        Text("蓝牙发现").tag(true)
-                    }.pickerStyle(.segmented)
-                    if bluetooth { discovery } else { wifi }
+                    Picker("连接方式", selection: $mode) {
+                        Text("相机直连 AP").tag(Mode.direct)
+                        Text("路由器 STA").tag(Mode.router)
+                        Text("蓝牙发现").tag(Mode.bluetooth)
+                    }.pickerStyle(.segmented).disabled(camera.connecting)
+                    if mode == .bluetooth { discovery } else { wifi }
                 }.padding(20)
-            }.background(Color.ink)
+            }.scrollDismissesKeyboard(.interactively).background(Color.ink)
             .navigationTitle("连接相机").navigationBarTitleDisplayMode(.inline)
             .toolbar { Button("完成") { dismiss() } }
         }
+        .onAppear {
+            guard !opened else { return }
+            opened = true
+            routerIP = camera.suggestedRouter
+            directIP = camera.hotspotAddress
+            if mode != .bluetooth && (camera.usingRouter || (!camera.connecting && !camera.online && camera.quickRouter)) { mode = .router }
+        }
+        .onChange(of: mode) { _, _ in
+            returnFromSettings = false
+            #if HOTSPOT
+            reveal = false
+            #endif
+        }
         .onDisappear { ble.stopSearch() }
         .onChange(of: camera.online) { _, value in if value { dismiss() } }
+        .onChange(of: camera.usingRouter) { _, router in
+            if camera.connecting { mode = router ? .router : .direct }
+        }
+        #if HOTSPOT
+        .fullScreenCover(isPresented: $scanning) {
+            CameraNetworkScanner { accept($0) }
+        }
+        .task(id: picture) { if let picture { await read(picture) } }
+        .confirmationDialog("移除星辰记住的相机密码和配置的热点？照片与传输记录会保留。", isPresented: $forget, titleVisibility: .visible) {
+            Button("忘记网络", role: .destructive) { camera.forgetNetwork() }
+        }
+        #endif
         .onChange(of: phase) { _, state in
-            if state == .active && reconnect && !camera.online {
-                reconnect = false
-                camera.connect()
+            #if HOTSPOT
+            if state != .active { reveal = false }
+            if scanning || reading || editingNetwork || camera.savedSSID != nil { return }
+            #endif
+            if state == .background { returnFromSettings = mode == .direct && !camera.connecting && !camera.online && !camera.canRestoreLink }
+            if state == .active && returnFromSettings {
+                returnFromSettings = false
+                if !camera.connecting && !camera.online { connectDirect() }
             }
         }
         .confirmationDialog("断开后传输将暂停，重新连接后可继续。", isPresented: $confirm, titleVisibility: .visible) {
@@ -49,44 +90,84 @@ struct ConnectView: View {
         if let info = camera.info {
             Label(info.model, systemImage: "checkmark.circle.fill").font(.title2.bold()).foregroundStyle(Color.gold)
             Text(camera.simulated ? "演示相机 · 不会操作真实设备" : "固件 \(info.version) · \(camera.host)").smallCaption()
-            Button("断开连接", role: .destructive) { confirm = true }.buttonStyle(.bordered)
-        } else {
-            Text("连接 Nikon Z50II").font(.title2.bold())
-            VStack(alignment: .leading, spacing: 19) {
-                step("1", "开启相机热点", "网络菜单 → 连接至智能设备 → Wi-Fi 连接（AP mode）→ 建立 Wi-Fi 连接。")
-                step("2", "让 iPhone 加入相机 Wi-Fi", "在「设置 → 无线局域网」里选择机身显示的网络，输入相机屏幕上的密码。提示无互联网时仍保持连接。")
-                step("3", "回到\(Brand.name)，轻点连接", "首次连接请允许访问本地网络。已加过相机热点时，可以直接尝试连接。")
-            }.padding(18).panel()
-            #if HOTSPOT
-            DisclosureGroup("在应用内加入相机热点") {
-                TextField("相机网络名称", text: $ssid).textInputAutocapitalization(.never).autocorrectionDisabled()
-                SecureField("Wi-Fi 密码", text: $password)
-                Button("加入热点并连接") { join() }.disabled(ssid.isEmpty || password.isEmpty)
-                if let hotspotError { Text(hotspotError).smallCaption() }
-            }
-            #endif
-            if let message = camera.message {
-                Label(message, systemImage: camera.reconnecting ? "arrow.triangle.2.circlepath" : "exclamationmark.triangle").font(.footnote).foregroundStyle(Color.orange)
-                if !camera.reconnecting { Button("检查\(Brand.name)权限") { openSettings() } }
-            }
-            Button {
-                if camera.connecting { camera.disconnect() } else { camera.connect() }
-            } label: {
-                HStack {
-                    if camera.connecting { ProgressView().tint(.black) }
-                    Text(camera.connecting ? "正在连接 · 取消" : camera.message == nil ? "已加入 Wi-Fi，连接相机" : "重新连接")
-                }
-            }.buttonStyle(GoldButton())
-            Toggle("从设置返回时自动尝试连接", isOn: $reconnect).font(.subheadline).tint(.gold)
-            DisclosureGroup("同一局域网或自定义地址", isExpanded: $advanced) {
-                VStack(alignment: .leading) {
-                    Text("在 STA 模式下请填机身的 IPv4 地址。相机需要允许 PTP/IP 会话。").smallCaption()
-                    HStack {
-                        TextField("相机 IP", text: $camera.host).keyboardType(.decimalPad).textFieldStyle(.roundedBorder)
-                        Button("恢复默认") { camera.host = "192.168.1.1" }
+            if let time = camera.connectionTime {
+                VStack(spacing: 12) {
+                    LabeledContent("连接方式", value: camera.usingRouter ? "路由器 · STA" : "Wi-Fi 直连")
+                    LabeledContent("发起到连上", value: time)
+                    if let preview = camera.previewTime { LabeledContent("连上到首张预览", value: preview) }
+                    if let rate = camera.transferRate ?? camera.lastTransferRate {
+                        LabeledContent(camera.downloading ? "当前接收速度" : "上张接收速度", value: rate)
                     }
-                }.padding(.top, 8)
-            }.font(.subheadline).disabled(camera.connecting)
+                }.font(.subheadline).monospacedDigit().padding(18).panel()
+            }
+            if !camera.simulated && camera.hasQuickConnect {
+                Toggle("打开星辰时自动连接", isOn: $camera.connectOnLaunch).tint(.gold)
+            }
+            Button("断开连接", role: .destructive) { confirm = true }.buttonStyle(.bordered)
+            if !camera.simulated && !camera.usingRouter { standbyGuide }
+        } else if camera.connecting {
+            VStack(alignment: .leading, spacing: 16) {
+                HStack(spacing: 12) {
+                    ProgressView().tint(.gold)
+                    Text(camera.reconnecting ? "正在恢复连接" : "正在连接 Z50II").font(.headline)
+                }
+                Text(camera.message ?? "请稍候").font(.subheadline).lineSpacing(5)
+                if camera.waitingForWiFi {
+                    Text(camera.usingRouter ? "请保持手机和相机连接同一个路由器。可以半按快门唤醒机身后立即重试。" : "星辰会在前台等待最多 2 分钟。相机亮屏后，如果手机没有自动连上，可以立即重试。").smallCaption()
+                    Button("已唤醒，立即重试") { camera.retryAfterWake() }.buttonStyle(GoldButton())
+                }
+                Button("取消连接") { camera.disconnect(abrupt: true) }.buttonStyle(.bordered)
+            }.frame(maxWidth: .infinity, alignment: .leading).padding(18).panel()
+            if !camera.usingRouter { standbyGuide }
+        } else {
+            if let message = camera.message {
+                VStack(alignment: .leading, spacing: 10) {
+                    Label(message, systemImage: "exclamationmark.circle").foregroundStyle(Color.orange)
+                    if camera.canRestoreLink {
+                        Button("重新连接并恢复传图") { camera.retryAfterWake() }.buttonStyle(GoldButton())
+                    }
+                    Button("检查星辰的本地网络权限") { openSettings() }
+                }.font(.footnote).lineSpacing(4).padding(16).panel()
+            }
+            if mode == .router {
+                routerForm
+            } else {
+                #if HOTSPOT
+                if let name = camera.savedSSID, !editingNetwork {
+                    VStack(alignment: .leading, spacing: 14) {
+                        Label("上次连接的相机", systemImage: "wifi").font(.headline)
+                        Text(name).font(.title3.weight(.semibold)).lineLimit(2).privacySensitive()
+                        Button("一键连接") { camera.connectSaved() }.buttonStyle(GoldButton()).accessibilityIdentifier("saved-wifi")
+                        HStack {
+                            Button("换相机或修改密码") { edit(ssid: name) }
+                            Spacer()
+                            Button("忘记网络", role: .destructive) { forget = true }
+                        }.font(.subheadline)
+                    }.padding(18).panel()
+                } else if editingNetwork {
+                    networkForm
+                } else {
+                    VStack(alignment: .leading, spacing: 15) {
+                        Text("首次连接 Z50II").font(.title2.bold())
+                        step("1", "打开「Wi-Fi 始终开启」", "机身网络菜单 → 连接至智能设备 → Wi-Fi 连接（AP mode）。设为 ON 后，待机时半按快门即可恢复热点。")
+                        step("2", "扫描网络名和密码", "在「当前设定」或「建立 Wi-Fi 连接」里查看。直接扫两行文字，无需二维码。")
+                        scanActions
+                    }.padding(18).panel()
+                }
+                if let scanIssue, !editingNetwork { Text(scanIssue).smallCaption() }
+                #else
+                step("1", "开启相机热点", "网络菜单 → 连接至智能设备 → Wi-Fi 连接（AP mode）→ 建立 Wi-Fi 连接。")
+                step("2", "加入相机 Wi-Fi", "当前签名不支持在应用内加入。请用 iPhone 的无线局域网设置加入，回到星辰会自动连接。")
+                #endif
+                if !editingNetwork {
+                    Button { connectDirect() } label: {
+                        Label("已连相机 Wi-Fi，直接连接", systemImage: "wifi")
+                            .font(.subheadline.weight(.medium)).frame(maxWidth: .infinity, minHeight: 44)
+                    }.buttonStyle(.bordered).accessibilityIdentifier("current-wifi")
+                }
+                standbyGuide
+                if !editingNetwork { directAddress }
+            }
             Divider()
             Button { camera.connect(demo: true) } label: {
                 HStack {
@@ -98,9 +179,153 @@ struct ConnectView: View {
                     Spacer()
                     Image(systemName: "chevron.right").font(.footnote)
                 }
-            }.disabled(camera.connecting).accessibilityIdentifier("demo-camera")
+            }.accessibilityIdentifier("demo-camera")
         }
     }
+
+    private var routerForm: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("同一 Wi-Fi · STA").font(.title2.bold())
+            Text("适合家里或工作室。iPhone 保持当前网络，不需要在星辰里填写路由器密码。").smallCaption()
+            VStack(alignment: .leading, spacing: 12) {
+                step("1", "把相机连到路由器", "网络菜单 → 连接至智能设备 → Wi-Fi 连接（STA mode）→ 创建配置文件。选与手机相同的 Wi-Fi，IP 选「自动获得」。")
+                step("2", "填相机的 IP 地址", "可在路由器的设备列表中查看。请填写相机的地址，避开网关和手机地址。")
+            }
+            TextField("例如 192.168.1.23", text: $routerIP)
+                .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.decimalPad)
+                .padding(14).background(Color.tile, in: RoundedRectangle(cornerRadius: 13))
+                .accessibilityIdentifier("router-ip")
+            if !routerIP.isEmpty && !CameraAddress.valid(routerIP) {
+                Text("请填写局域网内的 IPv4 地址。").font(.footnote).foregroundStyle(Color.orange)
+            }
+            Button(camera.savedRouter == routerIP ? "连接上次的相机" : "连接并记住地址") {
+                camera.connect(router: routerIP)
+            }.buttonStyle(GoldButton()).disabled(!CameraAddress.valid(routerIP)).accessibilityIdentifier("router-connect")
+            if camera.savedRouter != nil {
+                Button("忘记此地址", role: .destructive) { camera.forgetRouter(); routerIP = "" }
+            }
+            DisclosureGroup("怎样让连接更稳定？") {
+                Text("在路由器附近可试 5 GHz。避免会隔离设备的访客网络。若地址经常变化，可在路由器中为相机保留固定的 DHCP 地址。长时间传图可适当调长机身的 c3 待机定时器。").smallCaption().padding(.top, 8)
+            }.font(.subheadline)
+        }.padding(18).panel()
+    }
+
+    private func connectDirect() {
+        camera.host = directIP
+        camera.connect()
+    }
+
+    private var directAddress: some View {
+        DisclosureGroup("自定义热点地址", isExpanded: $advanced) {
+            HStack {
+                TextField("相机 IP", text: $directIP).keyboardType(.decimalPad).textFieldStyle(.roundedBorder)
+                Button("恢复默认") { directIP = "192.168.1.1" }
+            }.padding(.top, 8)
+        }.font(.subheadline)
+    }
+
+    private var standbyGuide: some View {
+        DisclosureGroup {
+            VStack(alignment: .leading, spacing: 16) {
+                step("1", "开机自动开启热点", "Z50II 的 C 固件 1.10 起，在「网络菜单 → 连接至智能设备 → Wi-Fi 连接（AP mode）→ Wi-Fi 始终开启」选择 ON。")
+                step("2", "传图时延长待机时间", "在「自定义设定菜单 → c3 电源关闭延迟 → 待机定时器」选较长的时间。时间越长越耗电。")
+                step("3", "待机后半按快门", "进入待机时机身会停发 Wi-Fi。半按快门重新唤醒，热点恢复后，星辰会在前台尝试续传。")
+                Link("检查固件更新（尼康下载中心）", destination: URL(string: "https://downloadcenter.nikonimglib.com/zh-cn/download/fw/605.html")!).font(.subheadline)
+                Link("查看尼康官方说明", destination: URL(string: "https://onlinemanual.nikonimglib.com/z50II/zh-cn/80-06.html")!)
+                    .font(.subheadline)
+            }.padding(.top, 14)
+        } label: {
+            VStack(alignment: .leading, spacing: 6) {
+                Label("黑屏后热点消失？", systemImage: "bolt.horizontal.circle").font(.headline)
+                Text("C 固件 1.10 起支持自动开热点。点此查看待机和固件设置。").smallCaption().multilineTextAlignment(.leading)
+            }
+        }.padding(16).panel().accessibilityIdentifier("standby-guide")
+    }
+
+    #if HOTSPOT
+    @ViewBuilder private var scanActions: some View {
+        Button { scanning = true } label: {
+            Label("扫描机身屏幕", systemImage: "viewfinder")
+        }.buttonStyle(GoldButton()).accessibilityIdentifier("scan-wifi")
+        HStack {
+            PhotosPicker(selection: $picture, matching: .images) {
+                Label("从照片识别", systemImage: "photo")
+            }
+            Spacer()
+            Button("手动填写") { edit() }.accessibilityIdentifier("manual-wifi")
+        }.font(.subheadline).frame(minHeight: 35)
+        if reading { ProgressView("正在本机识别…").font(.footnote) }
+    }
+
+    private var networkForm: some View {
+        let profile = CameraNetwork(ssid: draft.ssid, password: draft.password, address: directIP)
+        return VStack(alignment: .leading, spacing: 15) {
+            HStack {
+                Text("核对相机网络").font(.headline)
+                Spacer()
+                Button("返回") { editingNetwork = false; draft = .init(); scanIssue = nil; reveal = false }
+            }
+            TextField("网络名称（SSID）", text: $draft.ssid).accessibilityIdentifier("camera-ssid")
+                .padding(13).background(Color.tile, in: RoundedRectangle(cornerRadius: 12)).privacySensitive()
+            HStack {
+                if reveal && phase == .active {
+                    TextField("Wi-Fi 密码", text: $draft.password)
+                } else {
+                    SecureField("Wi-Fi 密码", text: $draft.password).textContentType(.password)
+                }
+                Button { reveal.toggle() } label: { Image(systemName: reveal ? "eye.slash" : "eye").frame(width: 36, height: 30) }
+                    .accessibilityLabel(reveal ? "隐藏密码" : "显示密码")
+            }.padding(.horizontal, 13).padding(.vertical, 9).background(Color.tile, in: RoundedRectangle(cornerRadius: 12))
+                .privacySensitive()
+            if let scanIssue { Text(scanIssue).smallCaption() }
+            if let problem = profile.validation, !draft.ssid.isEmpty && !draft.password.isEmpty {
+                Text(problem).foregroundStyle(Color.orange).font(.footnote)
+            }
+            directAddress
+            Toggle("记住这台相机", isOn: $remember).tint(.gold)
+            Text(remember ? "连接成功后密码仅保存在本机钥匙串。请核对 0 和 O、1 和 l，再允许系统加入网络。" : "仅本次加入，切到后台后 iPhone 可能断开热点。").smallCaption()
+            Button(remember ? "连接并记住" : "仅本次连接") {
+                reveal = false
+                camera.connect(network: profile, remember: remember)
+            }.buttonStyle(GoldButton()).disabled(profile.validation != nil).accessibilityIdentifier("join-camera")
+            HStack {
+                Button("重新扫描") { scanning = true }
+                Spacer()
+                PhotosPicker("从照片识别", selection: $picture, matching: .images)
+            }.font(.subheadline)
+            if reading { ProgressView("正在本机识别…") }
+        }
+        .textInputAutocapitalization(.never).autocorrectionDisabled()
+        .padding(18).panel()
+    }
+
+    private func edit(ssid: String = "") {
+        draft = CameraNetworkDraft(ssid: ssid)
+        editingNetwork = true
+        reveal = false
+        scanIssue = nil
+        if ssid.isEmpty { directIP = "192.168.1.1" }
+    }
+
+    private func accept(_ value: CameraNetworkDraft) {
+        guard !value.empty else { scanIssue = "未读到网络信息，请拍清网络名和密码，或手动填写。"; return }
+        edit()
+        draft = value
+        if !value.complete { scanIssue = "只读到了部分信息，请对照机身补全。" }
+    }
+
+    private func read(_ picture: PhotosPickerItem) async {
+        reading = true
+        defer { reading = false; self.picture = nil }
+        do {
+            guard let data = try await picture.loadTransferable(type: Data.self) else { throw CameraWiFiIssue.invalid }
+            let draft = try await CameraNetworkDraft.image(data)
+            if !Task.isCancelled { accept(draft) }
+        } catch {
+            if !Task.isCancelled { scanIssue = "暂时无法读取这张照片，请重新选择或手动填写。" }
+        }
+    }
+    #endif
 
     @ViewBuilder private var discovery: some View {
         Text(ble.connected ?? "附近的相机").font(.title2.bold())
@@ -125,7 +350,7 @@ struct ConnectView: View {
             }.buttonStyle(GoldButton())
             Button("检查蓝牙权限") { openSettings() }.font(.subheadline)
         } else {
-            Button("继续连接 Wi-Fi") { bluetooth = false }.buttonStyle(GoldButton())
+            Button("继续连接 Wi-Fi") { mode = camera.quickRouter ? .router : .direct; camera.quickConnect() }.buttonStyle(GoldButton())
             Button("断开蓝牙", role: .destructive) { ble.disconnect() }
         }
         Text("蓝牙仅建立低功耗连接，并读取机身公开的设备信息或电量。不执行 SnapBridge 专有配对。传图无需先连蓝牙。")
@@ -147,23 +372,6 @@ struct ConnectView: View {
         if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
     }
 
-    #if HOTSPOT
-    private func join() {
-        let config = NEHotspotConfiguration(ssid: ssid, passphrase: password, isWEP: false)
-        password = ""
-        config.joinOnce = false
-        NEHotspotConfigurationManager.shared.apply(config) { error in
-            DispatchQueue.main.async {
-                if let error, (error as NSError).code != NEHotspotConfigurationError.alreadyAssociated.rawValue {
-                    hotspotError = error.localizedDescription
-                } else {
-                    hotspotError = nil
-                    camera.connect()
-                }
-            }
-        }
-    }
-    #endif
 }
 
 struct GuideView: View {
@@ -187,6 +395,14 @@ struct GuideView: View {
     var body: some View {
         NavigationStack {
             Form {
+                Section {
+                    Toggle("打开星辰时自动连接", isOn: $camera.connectOnLaunch)
+                    if camera.canRememberAutoImport {
+                        Toggle("连上这台相机后自动接收新照片", isOn: Binding(get: { camera.rememberAutoImport }, set: camera.rememberAutoImport))
+                    }
+                } header: { Text("智能连接") } footer: {
+                    Text("保存过同一台相机的 AP 和 STA 后，星辰会根据当前网络自动选择。自动连接可能切换 Wi-Fi，手动断开后本次不再自动发起。")
+                }
                 Section("常用设置") {
                     Picker("边拍边传", selection: $camera.autoFormat) {
                         ForEach(TransferFormat.allCases, id: \.self) { Text($0.rawValue) }
@@ -205,14 +421,14 @@ struct GuideView: View {
                 }
                 Section("快速上手") {
                     DisclosureGroup("第一次传图") {
-                        Text("在相机上建立 Wi-Fi 连接，用 iPhone 加入该热点。回到\(Brand.name)连接相机，轻点「相机相册」选片，选择传入图库。拍摄和传图期间请保持应用在前台。")
+                        Text("户外用相机直连 AP，扫描机身网络名和密码后点「连接并记住」。在家可用路由器 STA，让相机和手机连接同一 Wi-Fi。连上后轻点「相机相册」选片，选择传入图库。拍摄和传图期间请保持应用在前台。")
                     }
                     DisclosureGroup("如何处理 NEF？") {
                         Text("优先在机身选用无损压缩。通过相机相册或「文件」选择 NEF。系统照片可能只提供配对的 JPEG，请核对 RAW 标签。原文件不会被改写，成片可另存到系统照片。")
                         Text("想保留拍摄时的配方效果，点「RAW → 机内色彩」使用内嵌预览，分辨率取决于文件。需要调白平衡、恢复高光或导出 16 位 TIFF 时，选「RAW 显影」。")
                     }
                     DisclosureGroup("Wi-Fi 连不上") {
-                        Text("关闭正在连接相机的其他应用，确认本地网络权限、相机热点和 IP 地址。若固件拒绝会话，可改用读卡器从「文件」导入。蓝牙连接不会自动开启相机 Wi-Fi。")
+                        Text("Z50II 的 C 固件 1.10 起，可在 AP mode 开启「Wi-Fi 始终开启」。待机时机身会停发信号，请半按快门唤醒。批量传图前可延长 c3 的待机定时器。若仍连不上，请关闭其他相机应用，再核对本地网络权限、密码和 IP 地址。")
                     }
                     DisclosureGroup("怎样批量调色？") {
                         Text("编辑一张照片后，从更多菜单复制配方。在图库长按照片开始多选，点「调色」选择粘贴。默认保留每张照片自己的裁剪和边框。")

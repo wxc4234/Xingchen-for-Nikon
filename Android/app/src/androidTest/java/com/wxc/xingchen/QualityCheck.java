@@ -29,12 +29,11 @@ public final class QualityCheck extends Instrumentation {
         int result=Activity.RESULT_OK;
         try {
             Context ctx=getTargetContext();
-            Library lib=new Library(ctx);
-            lib.load();
-            Engine engine=new Engine(new Films(ctx));
-            if(args==null || !"skip".equals(args.getString("raw"))) raw(ctx,lib,engine);
-            colors(lib,engine);
-            watermarks(lib);
+            if(args!=null && "wifi".equals(args.getString("only"))) {
+                wifi(ctx);
+            } else {
+                photos(ctx);
+            }
             record("PASS");
         } catch(Throwable e) {
             result=Activity.RESULT_CANCELED;
@@ -43,6 +42,43 @@ public final class QualityCheck extends Instrumentation {
         Bundle bundle=new Bundle();
         bundle.putString("stream",evidence.toString()+"\n");
         finish(result,bundle);
+    }
+
+    private void wifi(Context ctx) throws Exception {
+        CameraHotspot.Profile profile=new CameraHotspot.Profile("Z50II_TEST","SampleOnly88","10.0.2.2");
+        check(profile.validation()==null,"valid network");
+        check(new CameraHotspot.Profile("",profile.password,profile.address).validation()!=null,"reject blank SSID");
+        check(new CameraHotspot.Profile("camera","short",profile.address).validation()!=null,"reject short password");
+        check(new CameraHotspot.Profile("camera",profile.password,"8.8.8.8").validation()!=null,"reject public endpoint");
+        android.net.NetworkRequest request=CameraHotspot.request(profile);
+        if(android.os.Build.VERSION.SDK_INT>=31) {
+            check(request.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI),"Wi-Fi transport");
+            check(!request.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET),"local camera does not require internet");
+            check(request.getNetworkSpecifier() instanceof android.net.wifi.WifiNetworkSpecifier,"exact AP request");
+        }
+        CameraHotspot.Vault vault=new CameraHotspot.Vault(ctx,"qa-camera-network");
+        android.content.SharedPreferences prefs=ctx.getSharedPreferences("qa-camera-network",Context.MODE_PRIVATE);
+        try {
+            vault.clear();
+            check(vault.read()==null,"empty");
+            check(vault.save(profile),"save to keystore");
+            check(!prefs.getAll().toString().contains(profile.password)&&!prefs.getAll().toString().contains(profile.ssid),"no plaintext");
+            CameraHotspot.Profile loaded=new CameraHotspot.Vault(ctx,"qa-camera-network").read();
+            check(loaded!=null && loaded.ssid.equals(profile.ssid) && loaded.password.equals(profile.password)
+                && loaded.address.equals(profile.address),"restore from new instance");
+            vault.clear();
+            check(vault.read()==null,"forget");
+        } finally {vault.clear();}
+        record("Wi-Fi profile validation, local-only network request, encrypted persistence and removal");
+    }
+
+    private void photos(Context ctx) throws Exception {
+        Library lib=new Library(ctx);
+        lib.load();
+        Engine engine=new Engine(new Films(ctx));
+        if(args==null || !"skip".equals(args.getString("raw"))) raw(ctx,lib,engine);
+        colors(lib,engine);
+        watermarks(lib);
     }
 
     private void raw(Context ctx,Library lib,Engine engine) throws Exception {

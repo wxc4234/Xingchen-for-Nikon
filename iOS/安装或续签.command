@@ -57,27 +57,34 @@ with tempfile.TemporaryDirectory(prefix="frameport-install-") as folder:
             try:
                 profile = read_profile(entry)
                 team = profile["TeamIdentifier"][0]
-                if profile.get("LocalProvision") and device in profile.get("ProvisionedDevices", []) and profile["Entitlements"].get("application-identifier") == team + "." + bundle:
+                if profile["Entitlements"].get("get-task-allow") and device in profile.get("ProvisionedDevices", []) and profile["Entitlements"].get("application-identifier") == team + "." + bundle:
                     if team not in teams or teams[team]["ExpirationDate"] < profile["ExpirationDate"]:
                         teams[team] = profile
             except (ValueError, KeyError, IndexError, OSError, plistlib.InvalidFileException):
                 continue
     if len(teams) != 1:
-        sys.exit("没有唯一匹配这台手机和星辰的个人签名配置。请在 Xcode 中打开 FramePort.xcodeproj，选个人团队和这台手机后运行一次。")
+        sys.exit("没有唯一匹配这台手机和星辰的开发签名配置。请在 Xcode 中打开 FramePort.xcodeproj，选开发团队和这台手机后运行一次。")
     team, old = next(iter(teams.items()))
-    print("已核对 iPhone 17 Pro 与星辰的个人签名配置。连接方式为" + ("数据线" if transport == "wired" else "无线网络") + "。", flush=True)
+    print("已核对 iPhone 17 Pro 与星辰的开发签名配置。连接方式为" + ("数据线" if transport == "wired" else "无线网络") + "。", flush=True)
     describe(old)
+    hotspot = "NO" if old.get("LocalProvision") else "YES"
+    print("应用内加入相机热点" + ("已开启" if hotspot == "YES" else "未开启。免费团队请在系统设置加入热点。"), flush=True)
     if check_only:
         sys.exit(0)
     build = path / "Build"
     run("xcodebuild", "-quiet", "-project", project, "-scheme", "FramePort", "-configuration", "Release",
         "-destination", "platform=iOS,id=" + device, "-derivedDataPath", build, "-allowProvisioningUpdates",
-        "DEVELOPMENT_TEAM=" + team, "build")
+        "DEVELOPMENT_TEAM=" + team, "FRAMEPORT_HOTSPOT=" + hotspot, "build")
     app = build / "Build/Products/Release-iphoneos/FramePort.app"
     run("codesign", "--verify", "--strict", "--deep", app)
     signed = read_profile(app / "embedded.mobileprovision")
     if device not in signed["ProvisionedDevices"] or signed["Entitlements"]["application-identifier"] != team + "." + bundle:
         sys.exit("签名与手机不匹配，已停止。")
+    if hotspot == "YES":
+        permissions = plistlib.loads(subprocess.check_output(["codesign", "-d", "--entitlements", ":-", str(app)], stderr=subprocess.DEVNULL))
+        for flag in ("com.apple.developer.networking.HotspotConfiguration", "com.apple.developer.networking.wifi-info"):
+            if not permissions.get(flag) or not signed["Entitlements"].get(flag):
+                sys.exit("安装包缺少 Wi-Fi 权限，请在 Xcode 核对开发团队，已保留原应用。")
     describe(signed)
     if signed["ExpirationDate"] <= datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None):
         sys.exit("Xcode 未签发有效的新配置，已保留原应用。请在 Xcode 核对 Apple 账户并重试。")

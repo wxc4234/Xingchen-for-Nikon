@@ -280,7 +280,7 @@ final class Ptp implements Closeable {
                 return collected.toByteArray();
             } catch(Reply busy) {
                 // 只读且明确回复设备忙才退避，快门、对焦、参数写入绝不重放。
-                if(data!=null||!(op==0x1004||op==0x1007||op==0x1008||op==0x1014||op==0x101b)) throw busy;
+                if(data!=null||!(op==0x1004||op==0x1007||op==0x1008||op==0x100a||op==0x90c4||op==0x1014||op==0x101b)) throw busy;
                 retry(busy,attempt);
             }
         }
@@ -358,6 +358,23 @@ final class Ptp implements Closeable {
             try { return request(0x100a,4*1024*1024,null,id); } catch(Reply ignored) {}
         }
         return request(0x90c4,6*1024*1024,null,id);
+    }
+    byte[] largeThumbnail(int id) throws IOException {
+        return request(0x90c4,12*MIB,null,id);
+    }
+    // 用实际字节数推进。快速换片时只等已发的这一段，不能中途放弃 PTP 响应。
+    byte[] region(Photo photo,int offset,int size,BooleanSupplier canceled) throws IOException {
+        if(offset<0 || size<=0 || size>24*MIB || size>photo.length-offset) throw new IOException(INVALID);
+        byte[] result=new byte[size];
+        for(int n=0;n<size;) {
+            if(canceled.getAsBoolean()) throw new InterruptedIOException();
+            int count=Math.min(MIB,size-n);
+            byte[] part=request(0x101b,count,null,photo.id,offset+n,count);
+            if(part.length==0 || part.length>count) throw new IOException(INVALID);
+            System.arraycopy(part,0,result,n,part.length);
+            n+=part.length;
+        }
+        return result;
     }
     Property read(int property) throws IOException {
         if(!device.props.contains(property)) throw new Reply(0x200a);

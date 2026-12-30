@@ -1,4 +1,5 @@
 import SwiftUI
+import CryptoKit
 
 @MainActor
 final class CameraStore: ObservableObject {
@@ -17,7 +18,44 @@ final class CameraStore: ObservableObject {
     @Published var remoteError: String?
     @Published var galleryError: String?
     @Published var queueVisible = false
-    @Published var host = UserDefaults.standard.string(forKey: "cameraHost") ?? "192.168.1.1"
+    @Published var host = "192.168.1.1"
+    @Published private(set) var savedRouter: String?
+    @Published private(set) var preferRouter = false
+    @Published private(set) var usingRouter = false
+    private let preferences: UserDefaults
+    @Published var connectOnLaunch = false {
+        didSet { preferences.set(connectOnLaunch, forKey: "connectOnLaunch") }
+    }
+    @Published private var autoImportBody: Data?
+    private var smart = false
+    private var launchChecked = false
+    private var fallbackToHotspot = false
+    private var identityKey: String { usingRouter ? "lastRouterBody" : "lastHotspotBody" }
+
+    // 本机仅保存用于比对的标记。没有可靠身份时不跨网络自动切换或开启边拍边传。
+    private func marker(_ device: CameraInfo) -> Data? {
+        guard !simulated, !device.identity.isEmpty else { return nil }
+        return Data(SHA256.hash(data: Data((device.model + "|" + device.identity).utf8)))
+    }
+
+    var canRememberAutoImport: Bool { info.flatMap(marker) != nil }
+    var rememberAutoImport: Bool {
+        guard let body = info.flatMap(marker) else { return false }
+        return autoImportBody == body
+    }
+
+    func rememberAutoImport(_ enabled: Bool) {
+        guard let body = info.flatMap(marker) else { return }
+        autoImportBody = enabled ? body : nil
+        preferences.set(autoImportBody, forKey: "autoImportBody")
+        setAuto(enabled)
+    }
+
+    func connectAtLaunch() {
+        guard !launchChecked else { return }
+        launchChecked = true
+        if connectOnLaunch && hasQuickConnect && foreground { quickConnect() }
+    }
     @Published var autoFormat = TransferFormat(rawValue: UserDefaults.standard.string(forKey: "autoFormat") ?? "") ?? .raw {
         didSet { UserDefaults.standard.set(autoFormat.rawValue, forKey: "autoFormat") }
     }
@@ -33,9 +71,19 @@ final class CameraStore: ObservableObject {
     @Published private var activeKey: String?
     private var generation = UUID()
     private var listID = UUID()
+    private var inspecting: UUID?
     private var liveID = UUID()
     private let createSession: (String) -> CameraSession
     private let queueURL: URL?
+    @Published private(set) var waitingForWiFi = false
+    @Published private var savedNetwork: CameraNetwork?
+    private let wifi: (any CameraWiFiLink)?
+    private let vault: CameraNetworkVault
+    private var target: CameraNetwork?
+    private var rememberNetwork = true
+    private var handshake = UUID()
+    private var verifiedSSID = false
+    private var pathCheck: Task<Void, Never>?
     private var recovery: Recovery?
     private var recentRetries = [ContinuousClock.Instant]()
     private var health: Task<Void, Never>?
@@ -48,6 +96,17 @@ final class CameraStore: ObservableObject {
     private var hasBaseline = false
     private let thumbs = NSCache<NSString, NSData>()
     @Published private(set) var transferRate: String?
+    @Published private(set) var connectionTime: String?
+    @Published private(set) var previewTime: String?
+    @Published private(set) var lastTransferRate: String?
+    private var linkStarted = ContinuousClock.now
+    private var connectedAt = ContinuousClock.now
+
+    private func elapsed(since start: ContinuousClock.Instant) -> String {
+        let interval = (ContinuousClock.now - start).components
+        let seconds = Double(interval.seconds) + Double(interval.attoseconds) * 1e-18
+        return seconds < 0.1 ? "少于 0.1 秒" : String(format: "%.1f 秒", seconds)
+    }
 
     private struct Recovery {
         let device: CameraInfo
@@ -57,7 +116,7 @@ final class CameraStore: ObservableObject {
         let previous: Set<UInt32>?
     }
 
-    var reconnecting: Bool { recovery != nil }
+    var reconnecting: Bool { connecting && recovery != nil }
 
     var online: Bool { info != nil }
     var pending: Int { jobs.filter { !$0.state.finished }.count }
@@ -65,10 +124,26 @@ final class CameraStore: ObservableObject {
     var downloading: Bool { activeKey != nil }
     var battery: String? { settings.first { $0.id == 0x5001 }.map { $0.format($0.current) } }
 
-    init(library: Library, queueURL: URL? = nil, createSession: @escaping (String) -> CameraSession = CameraSession.init(host:)) {
+    init(library: Library, queueURL: URL? = nil, wifi: (any CameraWiFiLink)? = nil,
+         vault: CameraNetworkVault = CameraNetworkVault(), preferences: UserDefaults = .standard,
+         createSession: @escaping (String) -> CameraSession = CameraSession.init(host:)) {
         self.library = library
         self.queueURL = queueURL
         self.createSession = createSession
+        self.wifi = wifi
+        self.vault = vault
+        self.preferences = preferences
+        connectOnLaunch = preferences.bool(forKey: "connectOnLaunch")
+        autoImportBody = preferences.data(forKey: "autoImportBody")
+        if let address = preferences.string(forKey: "cameraHotspotIP"), CameraAddress.valid(address) { host = address }
+        if let address = preferences.string(forKey: "cameraRouterIP"), CameraAddress.valid(address) {
+            savedRouter = address
+            preferRouter = preferences.bool(forKey: "cameraPreferRouter")
+        }
+        #if HOTSPOT
+        if wifi != nil { savedNetwork = vault.load() }
+        #endif
+        wifi?.pathChanged = { [weak self] in self?.networkChanged() }
         thumbs.totalCostLimit = 12 * 1024 * 1024
         thumbs.countLimit = 120
         // 被系统结束后保留选片，重新打开只恢复为暂停，不擅自联网。
@@ -94,65 +169,267 @@ final class CameraStore: ObservableObject {
         } catch { library.toast("未能保存传输列表，请检查储存空间") }
     }
 
-    func connect(demo: Bool = false) {
-        guard session == nil, !connecting else { return }
-        host = host.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard demo || CameraAddress.valid(host) else { message = "请输入相机的局域网 IPv4 地址。"; return }
-        recentRetries = []
-        open(demo: demo)
+    var savedSSID: String? { savedNetwork?.ssid }
+    var hotspotAddress: String { savedNetwork?.address ?? preferences.string(forKey: "cameraHotspotIP") ?? "192.168.1.1" }
+    var suggestedRouter: String {
+        if let savedRouter { return savedRouter }
+        if let old = preferences.string(forKey: "cameraHost"), old != "192.168.1.1", CameraAddress.valid(old) { return old }
+        return ""
+    }
+    var quickRouter: Bool { savedRouter != nil && (preferRouter || savedNetwork == nil) }
+    var hasQuickConnect: Bool { savedRouter != nil || savedNetwork != nil }
+
+    func quickConnect() {
+        guard !connecting && !online else { return }
+        if canRestoreLink { retryAfterWake() }
+        else if quickRouter, let savedRouter { connect(router: savedRouter, smart: true) }
+        else if let savedNetwork { connect(network: savedNetwork, smart: true) }
     }
 
-    private func open(demo: Bool) {
+    func forgetRouter() {
+        guard !online, !connecting else { return }
+        savedRouter = nil
+        preferRouter = false
+        if usingRouter { recovery = nil; usingRouter = false }
+        preferences.removeObject(forKey: "lastRouterBody")
+        preferences.removeObject(forKey: "cameraRouterIP")
+        preferences.removeObject(forKey: "cameraHost")
+        preferences.removeObject(forKey: "cameraPreferRouter")
+        message = nil
+    }
+    var canRestoreLink: Bool { !connecting && recovery != nil }
+
+    func connectSaved() {
+        guard let savedNetwork else { return }
+        connect(network: savedNetwork)
+    }
+
+    func forgetNetwork() {
+        guard !online, !connecting, let savedNetwork else { return }
+        guard vault.clear() else { message = "未能清除钥匙串，请解锁手机后再试。"; return }
+        wifi?.forget(savedNetwork.ssid)
+        preferences.removeObject(forKey: "cameraSSID")
+        self.savedNetwork = nil
+        preferences.removeObject(forKey: "lastHotspotBody")
+        recovery = nil
+        target = nil
+        message = nil
+    }
+
+    func connect(demo: Bool = false, network: CameraNetwork? = nil, remember: Bool = true, router: String? = nil, smart: Bool = false) {
+        guard session == nil, !connecting else { return }
+        let address = (router ?? network?.address ?? host).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard demo || CameraAddress.valid(address) else { message = "请输入相机的局域网 IPv4 地址。"; return }
+        if let issue = network?.validation { message = issue; return }
+        host = address
+        usingRouter = !demo && router != nil
+        recovery = nil
+        recentRetries = []
+        target = (demo || usingRouter) ? nil : network
+        rememberNetwork = remember
+        self.smart = smart
+        fallbackToHotspot = false
+        startLink(demo: demo)
+    }
+
+    // 用户唤醒相机后可以立即重试。保留原机身份和未暂停的传输列表。
+    func retryAfterWake() {
+        guard !online, waitingForWiFi || canRestoreLink else { return }
+        recentRetries = []
+        startLink(demo: false)
+    }
+
+    private func startLink(demo: Bool) {
+        generation = UUID()
+        linkTask?.cancel()
+        session?.abort()
+        session = nil
         connecting = true
-        if recovery == nil { message = nil }
-        let current = UUID()
-        generation = current
+        waitingForWiFi = false
         simulated = demo
-        let address = recovery?.address ?? host
-        let camera = demo ? CameraSession(command: DemoWire(), event: DemoWire()) : createSession(address)
-        session = camera
-        let guid = UserDefaults.standard.string(forKey: "ptpGuid").flatMap(UUID.init(uuidString:)) ?? UUID()
-        UserDefaults.standard.set(guid.uuidString, forKey: "ptpGuid")
+        updateIdleTimer()
+        guard demo || foreground else { message = "回到前台后会自动重连"; return }
+        if !fallbackToHotspot { linkStarted = .now }
+        let current = generation
+        let deadline = ContinuousClock.now.advanced(by: .seconds(120))
+        message = demo ? nil : recovery == nil ? "正在连接相机" : "连接中断，正在恢复"
         linkTask = Task { [self] in
-            do {
-                let device = try await camera.begin(guid: guid, objectAdded: { [weak self] id in
-                    await self?.noticed(id, on: current)
-                }, disconnected: { [weak self] in
-                    await self?.lost(current)
-                })
-                guard generation == current else { return }
-                let plan = recovery
-                if let plan, device.model != plan.device.model || device.identity != plan.device.identity {
-                    disconnect(abrupt: true)
-                    message = "这不是刚才的相机，已保留暂停的任务。请确认 Wi-Fi 后重新连接。"
+            if smart && recovery == nil && !fallbackToHotspot && sameSavedBody,
+               let savedNetwork, let savedRouter, let wifi {
+                message = "正在判断相机热点和路由器连接"
+                let state = await wifi.state(for: savedNetwork)
+                guard generation == current, !Task.isCancelled else { return }
+                let reachable = wifi.onLocalSubnet(savedRouter)
+                usingRouter = state != .ready && state != .offline && (reachable ?? preferRouter)
+                target = usingRouter ? nil : savedNetwork
+                host = usingRouter ? savedRouter : savedNetwork.address
+                message = usingRouter ? "先在当前 Wi-Fi 连接相机" : "正在连接相机热点"
+            }
+            let address = recovery?.address ?? host
+            let approved = rememberNetwork && target != nil && target == savedNetwork
+            let retries: [Duration] = approved ? [.seconds(12), .seconds(28), .seconds(45)] : []
+            let gate = demo ? nil : wifi.map { CameraNetworkGate($0, retryDelays: retries) }
+            let delays: [Int]
+            if recovery != nil {
+                // STA 下手机仍连着路由器，Wi-Fi 可用并不代表休眠的机身已经回来。
+                delays = usingRouter ? [600, 1600, 3500, 7000, 10000, 15000, 20000, 25000, 30000] : [600, 1600, 3500, 7000]
+            } else { delays = target != nil ? [0, 900, 2000] : [0] }
+            for (index, delay) in delays.enumerated() {
+                do {
+                    if delay > 0 { try await Task.sleep(for: .milliseconds(delay)) }
+                    try await gate?.wait(for: target, remember: rememberNetwork, until: deadline) { [weak self] text, waiting in
+                        guard let self, generation == current else { return }
+                        if message != text { message = text }
+                        if waitingForWiFi != waiting { waitingForWiFi = waiting }
+                    }
+                    try Task.checkCancellation()
+                    guard generation == current else { return }
+                    waitingForWiFi = false
+                    if !demo { message = index == 0 ? "正在确认相机，请允许访问本地网络" : "正在重新连接机身 \(index + 1)/\(delays.count)" }
+                    let camera = demo ? CameraSession(command: DemoWire(), event: DemoWire()) : createSession(address)
+                    session = camera
+                    let attempt = UUID()
+                    handshake = attempt
+                    let device = try await identify(camera, attempt: attempt, current: current)
+                    guard generation == current, !Task.isCancelled else { camera.abort(); return }
+                    guard session === camera else { throw CameraFault.lost }
+                    if let plan = recovery, device.model != plan.device.model || device.identity != plan.device.identity {
+                        disconnect(abrupt: true)
+                        message = "这不是刚才的相机，已保留暂停的任务。请确认 Wi-Fi 后重新连接。"
+                        return
+                    }
+                    if smart, recovery == nil, let expected = preferences.data(forKey: identityKey), marker(device) != expected {
+                        disconnect(abrupt: true)
+                        message = "这个地址上的相机已更换。请确认机身后从连接设置重新添加。"
+                        return
+                    }
+                    if let target, let wifi {
+                        let route = await wifi.state(for: target)
+                        try Task.checkCancellation()
+                        guard session === camera, route != .other, route != .offline else { throw CameraFault.lost }
+                    }
+                    verifiedSSID = gate?.verified == true
+                    await connected(device, camera: camera, address: address, id: current)
+                    return
+                } catch {
+                    guard generation == current, !Task.isCancelled else { return }
+                    handshake = UUID()
+                    session?.abort()
+                    session = nil
+                    let fault = error as? CameraFault
+                    if smart, usingRouter, recovery == nil, sameSavedBody, !fallbackToHotspot, let savedNetwork,
+                       fault == .lost || fault == .timeout {
+                        // STA 目标未响应，仅当此前两种方式均确认过同一机身才转用 AP。
+                        fallbackToHotspot = true
+                        usingRouter = false
+                        target = savedNetwork
+                        host = savedNetwork.address
+                        startLink(demo: false)
+                        message = "路由器上的相机未响应，改用已记住的相机热点"
+                        return
+                    }
+                    if index + 1 < delays.count, let fault,
+                       [.timeout, .lost, .refused, .response(0x2019)].contains(fault) {
+                        if usingRouter {
+                            message = "正在等待路由器上的相机，请半按快门唤醒"
+                            waitingForWiFi = true
+                        } else if let wifi, let target, await wifi.state(for: target) != .ready {
+                            guard generation == current, !Task.isCancelled else { return }
+                            // 若 Wi-Fi 在握手中消失，先等它恢复，禁止在其他路由上反复发起会话。
+                            message = "相机热点已中断，正在等待恢复"
+                        } else {
+                            guard generation == current, !Task.isCancelled else { return }
+                            message = "机身暂未响应，正在重试"
+                        }
+                        continue
+                    }
+                    connecting = false
+                    waitingForWiFi = false
+                    simulated = false
+                    let suggest = usingRouter && (fault == .lost || fault == .timeout || error as? CameraWiFiIssue == .timeout)
+                    let reason = suggest ? "未找到路由器上的相机。确认手机和相机连着同一 Wi-Fi，再核对机身 IP 和本地网络权限。" : error.localizedDescription
+                    message = reason + (recovery == nil ? "" : " 已保留传输进度。")
+                    updateIdleTimer()
                     return
                 }
-                info = device
-                connecting = false
-                message = nil
-                recovery = nil
-                if !demo { UserDefaults.standard.set(address, forKey: "cameraHost") }
-                if let plan {
-                    for i in jobs.indices where plan.resume.contains(jobs[i].id) && jobs[i].state == .paused {
-                        jobs[i].state = .queued
-                    }
-                    library.toast(plan.resume.isEmpty ? "已重新连接" : "已重新连接，继续传图")
-                    startNext()
-                    if plan.watch { watch(previous: plan.previous) }
-                } else { library.toast("已连接 \(device.model)") }
-                refresh()
-                if !demo { maintainLink(current, camera: camera) }
-                await readSettings()
-            } catch {
-                guard generation == current else { return }
-                let plan = recovery
-                disconnect(abrupt: true)
-                if let plan, let fault = error as? CameraFault,
-                   [.timeout, .lost, .refused, .response(0x2019)].contains(fault) {
-                    schedule(plan)
-                } else { message = error.localizedDescription }
             }
         }
+    }
+
+    private var sameSavedBody: Bool {
+        guard let router = preferences.data(forKey: "lastRouterBody"),
+              let direct = preferences.data(forKey: "lastHotspotBody") else { return false }
+        return router == direct
+    }
+
+    private func identify(_ camera: CameraSession, attempt: UUID, current: UUID) async throws -> CameraInfo {
+        let guid = UserDefaults.standard.string(forKey: "ptpGuid").flatMap(UUID.init(uuidString:)) ?? UUID()
+        UserDefaults.standard.set(guid.uuidString, forKey: "ptpGuid")
+        return try await camera.begin(guid: guid, objectAdded: { [weak self] id in
+            await self?.noticed(id, on: current)
+        }, disconnected: { [weak self] in
+            await self?.eventDisconnected(attempt, current: current)
+        })
+    }
+
+    private func eventDisconnected(_ attempt: UUID, current: UUID) {
+        guard generation == current, handshake == attempt else { return }
+        if online { lost(current) }
+        else { session?.abort(); session = nil }
+    }
+
+    private func connected(_ device: CameraInfo, camera: CameraSession, address: String, id: UUID) async {
+        let plan = recovery
+        connectedAt = .now
+        connectionTime = simulated ? nil : elapsed(since: linkStarted)
+        previewTime = nil
+        info = device
+        connecting = false
+        waitingForWiFi = false
+        message = nil
+        recovery = nil
+        updateIdleTimer()
+        var failedToSave = false
+        if !simulated {
+            if usingRouter {
+                preferences.set(marker(device), forKey: identityKey)
+                savedRouter = address
+                preferences.set(address, forKey: "cameraRouterIP")
+            } else {
+                preferences.set(address, forKey: "cameraHotspotIP")
+            }
+            preferRouter = usingRouter
+            preferences.set(usingRouter, forKey: "cameraPreferRouter")
+            if rememberNetwork, let target {
+                if savedNetwork == target || vault.save(target) {
+                    preferences.set(marker(device), forKey: identityKey)
+                    savedNetwork = target
+                    UserDefaults.standard.removeObject(forKey: "cameraSSID")
+                } else { failedToSave = true }
+            }
+        }
+        if let plan {
+            for i in jobs.indices where plan.resume.contains(jobs[i].id) && jobs[i].state == .paused {
+                jobs[i].state = .queued
+            }
+            library.toast(plan.resume.isEmpty ? "已重新连接" : "已重新连接，继续传图")
+            startNext()
+            if plan.watch { watch(previous: plan.previous) }
+        } else {
+            if rememberAutoImport { watch(previous: nil) }
+            library.toast(failedToSave ? "已连接，但未能记住相机网络" : auto ? "已连接，自动接收新照片" : "已连接 \(device.model)")
+        }
+        refresh()
+        if !simulated {
+            maintainLink(id, camera: camera)
+            // 只有一条命令通道。让第一行相片优先占用，避免十几次参数往返拖慢首屏。
+            while loading && files.count < 3 && ContinuousClock.now - connectedAt < .seconds(2) {
+                do { try await Task.sleep(for: .milliseconds(40)) } catch { return }
+                guard generation == id else { return }
+            }
+        }
+        guard generation == id else { return }
+        await readSettings()
     }
 
     private func noticed(_ object: UInt32, on id: UUID) {
@@ -161,39 +438,47 @@ final class CameraStore: ObservableObject {
     }
 
     private func lost(_ id: UUID) {
-        guard id == generation else { return }
-        var plan = recovery
-        if let info, !simulated, !info.identity.isEmpty {
-            let running = jobs.filter { $0.state == .downloading || $0.state == .queued }
-            plan = Recovery(device: info, address: host, resume: Set(running.map(\.id)),
+        guard id == generation, let info else { return }
+        let network = target
+        let wasRouter = usingRouter
+        let running = jobs.filter { $0.state == .downloading || $0.state == .queued }
+        let plan = Recovery(device: info, address: host, resume: Set(running.map(\.id)),
                             watch: auto, previous: hasBaseline ? known : nil)
-        }
+        let safe = !simulated && !info.identity.isEmpty
         disconnect(abrupt: true)
-        if let plan { schedule(plan) }
-        else { message = CameraFault.lost.localizedDescription }
-    }
-
-    private func schedule(_ plan: Recovery) {
-        let delays = [600, 1600, 3500, 7000]
-        // 即使每次握手都成功、第一段数据却立刻断开，也限制短时间内的循环重连。
+        guard safe else { message = CameraFault.lost.localizedDescription; return }
+        target = network
+        usingRouter = wasRouter
+        recovery = plan
+        // 限制连续“握手成功后立刻掉线”的循环。网络尚未就绪时不消耗机身重试。
         recentRetries.removeAll { ContinuousClock.now - $0 > .seconds(100) }
-        guard recentRetries.count < delays.count else {
-            message = "暂时连不上原相机，已保留进度。请唤醒机身并确认 Wi-Fi 后重试。"
-            library.toast("重连暂停，已保留传输进度")
+        if recentRetries.count >= 4 {
+            message = "相机频繁断开，已保留进度。请唤醒相机后重试。"
             return
         }
-        recovery = plan
-        connecting = true
-        guard foreground else { message = "回到前台后会自动重连"; return }
-        let phase = generation
-        let attempt = recentRetries.count
-        message = "连接中断，正在重连 \(attempt + 1)/\(delays.count)"
-        linkTask = Task {
-            do { try await Task.sleep(for: .milliseconds(delays[attempt])) }
-            catch { return }
-            guard foreground, phase == generation, recovery != nil else { return }
-            recentRetries.append(.now)
-            open(demo: false)
+        recentRetries.append(.now)
+        startLink(demo: false)
+    }
+
+    private func networkChanged() {
+        guard let wifi, foreground, online, !simulated else { return }
+        pathCheck?.cancel()
+        let id = generation
+        pathCheck = Task { [weak self] in
+            // 切换路由时系统会短暂上报无路径，先等它稳定，避免打断仍在前进的下载。
+            do { try await Task.sleep(for: .milliseconds(850)) } catch { return }
+            guard let self, generation == id, foreground else { return }
+            let state = await wifi.state(for: target)
+            guard generation == id, !Task.isCancelled, foreground else { return }
+            if state == .offline || state == .other { lost(id); return }
+            // 普通家庭网络的名称对星辰不可见。从可确认的热点跳到未知网络时再查一次。
+            if state == .unknown && verifiedSSID {
+                let last = lastUIUpdate
+                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                let check = await wifi.state(for: target)
+                guard generation == id, !Task.isCancelled, foreground, last == lastUIUpdate else { return }
+                if check != .ready { lost(id) }
+            }
         }
     }
 
@@ -201,7 +486,7 @@ final class CameraStore: ObservableObject {
         health?.cancel()
         health = Task { [weak self] in
             while !Task.isCancelled {
-                do { try await Task.sleep(for: .seconds(12)) } catch { return }
+                do { try await Task.sleep(for: .seconds(5)) } catch { return }
                 guard let self, self.generation == id else { return }
                 if !self.foreground || self.downloading || self.live || self.loading || self.parametersBusy || self.auto { continue }
                 await self.probe(camera, id: id)
@@ -222,7 +507,8 @@ final class CameraStore: ObservableObject {
         updateIdleTimer()
         if active {
             finishBackground()
-            if let recovery, session == nil { schedule(recovery); return }
+            if connecting && session == nil { startLink(demo: false); return }
+            networkChanged()
             if let session, online {
                 startNext()
                 if !downloading && !simulated {
@@ -232,7 +518,13 @@ final class CameraStore: ObservableObject {
             }
         } else {
             stopLive()
-            if recovery != nil && session == nil { linkTask?.cancel() }
+            if connecting && !simulated {
+                generation = UUID()
+                linkTask?.cancel()
+                session?.abort()
+                session = nil
+                message = "回到前台后会自动继续"
+            }
             guard downloading, backgroundTask == .invalid else { return }
             backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "保存当前相机原片") { [weak self] in
                 guard let self else { return }
@@ -251,15 +543,23 @@ final class CameraStore: ObservableObject {
     }
 
     private func updateIdleTimer() {
-        UIApplication.shared.isIdleTimerDisabled = foreground && downloading
+        UIApplication.shared.isIdleTimerDisabled = foreground && (downloading || (connecting && !simulated) || auto || live)
     }
 
     func disconnect(abrupt: Bool = false) {
         generation = UUID()
         recovery = nil
+        smart = false
+        fallbackToHotspot = false
+        pathCheck?.cancel()
+        target = nil
+        usingRouter = false
+        verifiedSSID = false
+        waitingForWiFi = false
         linkTask?.cancel()
         health?.cancel()
         listTask?.cancel()
+        inspecting = nil
         setAuto(false)
         pauseAll()
         finishBackground()
@@ -277,6 +577,9 @@ final class CameraStore: ObservableObject {
         session = nil
         connecting = false
         info = nil
+        connectionTime = nil
+        previewTime = nil
+        lastTransferRate = nil
         simulated = false
         message = nil
         files = []
@@ -289,11 +592,12 @@ final class CameraStore: ObservableObject {
         parametersBusy = false
         galleryError = nil
         remoteError = nil
+        updateIdleTimer()
     }
 
     // 选中的原片优先，缩略图、参数刷新和轮询不用抢同一个 PTP 命令通道。
     private func waitForSlot(_ camera: CameraSession) async throws {
-        while downloading || !foreground {
+        while downloading || !foreground || inspecting != nil {
             try await Task.sleep(for: .milliseconds(150))
         }
         try Task.checkCancellation()
@@ -311,7 +615,44 @@ final class CameraStore: ObservableObject {
         return bytes
     }
 
-    func refresh(next: Bool = false) {
+    // 一次只优化屏幕中可见的照片。快速滑动时取消后面的请求，不让旧缩略图堵住大图和原片。
+    func sharpenGrid(_ file: CameraFile) async throws -> Data? {
+        guard let session, online else { return nil }
+        try await waitForSlot(session)
+        let bytes = try await session.gridPhoto(file)
+        try Task.checkCancellation()
+        guard self.session === session else { throw CancellationError() }
+        return bytes
+    }
+
+    func inspect(_ file: CameraFile, fine: Bool) async throws -> CardDetail {
+        guard let session, online else { throw CameraFault.lost }
+        let token = UUID()
+        inspecting = token
+        defer { if inspecting == token { inspecting = nil } }
+        if alreadySaved(file), let saved = library.shots.first(where: { $0.importedFrom == file.key }),
+           let image = try? await RenderEngine.shared.render(saved, Recipe(), limit: fine ? 6000 : 2560) {
+            try Task.checkCancellation()
+            guard self.session === session else { throw CancellationError() }
+            return CardDetail(image: image, kind: .local, finer: !fine && max(saved.width, saved.height) > 2560)
+        }
+        try Task.checkCancellation()
+        guard self.session === session, foreground else { throw CancellationError() }
+        let result = try await session.picture(file, fine: fine)
+        try Task.checkCancellation()
+        guard self.session === session else { throw CancellationError() }
+        return result
+    }
+
+    func loadNearEnd(format: TransferFormat = .all, query: String = "", excluding: Set<String> = []) {
+        guard online, more, !loading, galleryError == nil else { return }
+        refresh(next: true) { item in
+            format.includes(item) && !excluding.contains(item.key) &&
+                (query.isEmpty || item.name.localizedCaseInsensitiveContains(query) || item.dateString.contains(query))
+        }
+    }
+
+    func refresh(next: Bool = false, thumbnailNeeded: @escaping (CameraFile) -> Bool = { _ in true }) {
         guard let session, online, !loading else { return }
         loading = true
         galleryError = nil
@@ -333,10 +674,15 @@ final class CameraStore: ObservableObject {
                     guard let id = remaining.popLast() else { break }
                     do {
                         guard var photo = try await session.file(id) else { continue }
-                        photo.thumb = try await thumbnail(for: photo, camera: session)
+                        if thumbnailNeeded(photo) { photo.thumb = try await thumbnail(for: photo, camera: session) }
                         try Task.checkCancellation()
+                        if previewTime == nil, !simulated, photo.thumb?.isEmpty == false {
+                            previewTime = elapsed(since: connectedAt)
+                        }
                         if let index = files.firstIndex(where: { $0.id == id }) { files[index] = photo }
                         else { files.append(photo) }
+                        // 长时间翻卡时只保留最近几屏的小图，之前的照片可由会话缓存或机身重新填充。
+                        if files.count > 108 { files[files.count - 109].thumb = nil }
                         count += 1
                     } catch CameraFault.response(0x2009) { continue }
                 }
@@ -376,11 +722,13 @@ final class CameraStore: ObservableObject {
         hasBaseline = false
         auto = false
         if enabled && online { watch(previous: nil) }
+        updateIdleTimer()
     }
 
     private func watch(previous: Set<UInt32>?) {
         guard let session else { return }
         auto = true
+        updateIdleTimer()
         monitor = Task {
             do {
                 if let previous { known = previous }
@@ -413,6 +761,7 @@ final class CameraStore: ObservableObject {
                 guard !Task.isCancelled, self.session === session else { return }
                 if let fault = error as? CameraFault, fault == .lost || fault == .timeout { lost(generation); return }
                 auto = false
+                updateIdleTimer()
                 library.alert = "边拍边传已暂停。\n" + error.localizedDescription
             }
         }
@@ -516,6 +865,7 @@ final class CameraStore: ObservableObject {
                     await self?.report(value, for: job.id, committed: true)
                 })
                 try Task.checkCancellation()
+                if let transferRate, !demo { lastTransferRate = transferRate }
                 let saved = try await library.add(temp, name: job.file.name, origin: demo ? .sample : .camera, key: job.id, date: job.file.date)
                 try? FileManager.default.removeItem(at: temp)
                 if let i = jobs.firstIndex(where: { $0.id == job.id }) {
@@ -581,6 +931,7 @@ final class CameraStore: ObservableObject {
     func startLive() {
         guard let session, info?.live == true, !live else { return }
         live = true
+        updateIdleTimer()
         let token = UUID()
         liveID = token
         preview = Task {
@@ -612,6 +963,7 @@ final class CameraStore: ObservableObject {
         guard live else { return }
         preview?.cancel()
         live = false
+        updateIdleTimer()
         frame = nil
         if let session { Task { _ = try? await session.call(0x9202) } }
     }

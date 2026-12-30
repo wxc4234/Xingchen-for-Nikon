@@ -4,6 +4,8 @@
 
 Xingchen (星辰) is a native iOS and Android app for the Nikon Z50II. Browse photos on your camera over Wi-Fi, develop Nikon RAW files (NEF) and add shooting settings to the finished image. Originals and edits stay on your phone. You can work offline without an account or a server.
 
+**[Release notes](https://github.com/wxc4234/Xingchen-for-Nikon/releases/tag/v1.3.0)** · [Build iOS 1.3.0](iOS/README.en.md#run-in-xcode) · [Download Android 1.1.0 APK](https://github.com/wxc4234/Xingchen-for-Nikon/releases/download/v1.3.0/Xingchen-1.1.0.apk)
+
 [Try the demo](#try-the-demo) · [Connect a camera](#connect-a-camera) · [Build for iOS](iOS/README.en.md) · [Build for Android](Android/README.en.md) · [License](#license)
 
 <p align="center">
@@ -26,10 +28,12 @@ Have your own NEF files? Tap **Import photos (导入照片)** and look for **文
 
 ## Connect a camera
 
-1. Close any other app that is using the camera. In the Z50II network menu, select **Connect to smart device → Wi-Fi connection (AP mode) → Establish Wi-Fi connection**. See [Nikon’s wireless guide](https://onlinemanual.nikonimglib.com/z50II/en/24-02.html) for the camera menus.
-2. Join the network shown on the camera using your phone’s Wi-Fi settings. Stay connected even if the phone reports no internet access.
-3. Return to Xingchen and tap **连接相机**. The default address is `192.168.1.1`. If you are on a shared network, enter the camera’s actual local IPv4 address.
-4. In **相机相册**, filter by RAW and select photos. Tap **传入图库** (Import to library) on iOS or **下载** (Download) on Android. Keep Xingchen in the foreground until the queue finishes. Your copies appear under **Library (图库)**.
+1. Close other apps using the camera. In the Z50II network menu, choose **Connect to smart device → Wi-Fi connection (AP mode)**. On C firmware 1.10 or later, turn on [Wi-Fi always on](https://onlinemanual.nikonimglib.com/z50II/en/80-06.html). Half-press the shutter button to wake a sleeping camera.
+2. Open **连接相机** (Connect camera). On iOS, tap **扫描机身屏幕** to scan the network name and password, check both fields and tap **连接并记住**. On Android, choose **加入并记住相机 Wi-Fi** and enter the details. Approve the system prompt. Next time, tap **一键连接**.
+3. Alternatively, follow [Nikon’s STA instructions](https://onlinemanual.nikonimglib.com/z50II/en/24-02.html) to join both devices to the same router. Choose **路由器 STA** in Xingchen and enter the camera’s local IPv4 address.
+4. In both **相机相册** (Camera album) and **图库** (Library), tap a photo to open it, swipe to move between photos and double-tap or pinch to zoom. Tap **选择** (Select), then drag sideways across photos. Keep your finger down and move up or down to cover multiple rows. Hold at an edge to scroll. Drag back to undo part of the selection or start on a selected photo to deselect a range.
+
+The camera album loads more photos as you scroll. If the camera supports partial reads and the NEF contains suitable previews, Xingchen reads an embedded JPEG and requests a larger one on zoom. Downloading the original still gives you the NEF. Tap **传入图库** on iOS or **下载** on Android to import the selected files. Keep the app in the foreground until the transfer finishes.
 
 Wi-Fi carries files and remote commands over PTP/IP. Bluetooth is optional and supports discovery, reconnection and reading public device information where available. Xingchen cannot transfer photos over Bluetooth, turn on the camera hotspot or perform proprietary SnapBridge pairing. If the camera refuses a session, use a card reader.
 

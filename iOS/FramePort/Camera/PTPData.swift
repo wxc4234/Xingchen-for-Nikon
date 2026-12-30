@@ -1,11 +1,12 @@
 import Foundation
 
 enum CameraFault: LocalizedError, Equatable {
-    case timeout, lost, invalid, oversized, refused, unsupported, response(UInt16)
+    case timeout, lost, localPermission, invalid, oversized, refused, unsupported, response(UInt16)
 
     var errorDescription: String? {
         switch self {
         case .timeout: "相机没有响应。请确认手机已加入相机 Wi‑Fi，允许了本地网络访问，且相机没有休眠。"
+        case .localPermission: "iPhone 未允许本地网络访问。请在星辰的系统设置里打开「本地网络」，再点连接。"
         case .lost: "相机连接已断开。请检查 Wi‑Fi，再点重新连接。"
         case .invalid: "相机回复不完整，已停止本次操作。"
         case .oversized: "文件超过本应用的照片传输上限。请改用读卡器。"

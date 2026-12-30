@@ -2,6 +2,8 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+    <key>NSCameraUsageDescription</key>
+    <string>拍摄相机的 Wi-Fi 页面，在本机识别网络名称和密码。照片不会存入相册或上传。</string>
     <key>UIAppFonts</key>
     <array>
         <string>Fonts/Audiowide-Regular.ttf</string>

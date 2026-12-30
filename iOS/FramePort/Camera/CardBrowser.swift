@@ -4,10 +4,13 @@ struct CardBrowser: View {
     @EnvironmentObject private var camera: CameraStore
     @EnvironmentObject private var library: Library
     @EnvironmentObject private var routes: Routes
-    @State private var selected = Set<UInt32>()
+    @State private var selected = Set<String>()
+    @State private var selecting = false
+    @State private var pendingSave: CameraFile?
     @State private var filter = TransferFormat.all
     @State private var untransferred = false
-    @State private var preview: CameraFile?
+    @State private var preview: AlbumPhoto?
+    @State private var openingImage: UIImage?
     @State private var query = ""
 
     private var saved: Set<String> { Set(library.shots.compactMap(\.importedFrom)) }
@@ -20,15 +23,20 @@ struct CardBrowser: View {
     }
 
     var body: some View {
-        VStack(spacing: 14) {
+        VStack(spacing: 9) {
             HStack(spacing: 6) {
-                Text("相机相册").font(.title2.bold())
+                Text(selecting ? "已选 \(selected.count) 张" : "相机相册").font(.title2.bold()).lineLimit(1).minimumScaleFactor(0.75)
                 Spacer()
                 if camera.online {
-                    RoundButton(symbol: "arrow.clockwise", label: "刷新相册") {
-                        camera.refresh()
-                        selected.removeAll()
-                    }.disabled(camera.loading)
+                    Button(selecting ? "取消" : "选择") {
+                        if selecting { selected.removeAll() }
+                        selecting.toggle()
+                    }
+                    .font(.subheadline.weight(.medium)).padding(.horizontal, 16).frame(height: 38)
+                    .background(Color.tile, in: Capsule()).frame(minHeight: 44)
+                    if !selecting {
+                        RoundButton(symbol: "arrow.clockwise", label: "刷新相册", action: refresh).disabled(camera.loading)
+                    }
                 }
                 TransferButton()
             }.padding(.horizontal, 18).padding(.top, 12)
@@ -37,41 +45,54 @@ struct CardBrowser: View {
                 if camera.reconnecting {
                     ProgressView()
                     Text(camera.message ?? "正在恢复连接").font(.headline)
+                    if camera.waitingForWiFi { Button("已唤醒，立即重试") { camera.retryAfterWake() } }
                     Button("取消重连") { camera.disconnect(abrupt: true) }
                 } else {
-                    EmptyPanel(symbol: "sdcard", title: "连接后就能挑选原片", message: camera.message ?? "支持 NEF、JPEG 和 HEIF。照片传到图库后，可以离线调色或分享。", actionTitle: "连接相机") { routes.connect() }
+                    EmptyPanel(symbol: "sdcard", title: "连接后就能挑选原片", message: camera.message ?? "支持 NEF、JPEG 和 HEIF。照片传到图库后，可以离线调色或分享。", actionTitle: "连接相机") { routes.quickConnect(camera) }
                 }
                 Spacer()
             } else {
                 browser
             }
         }
-        .sheet(item: $preview) { file in
-            NavigationStack {
-                VStack(spacing: 16) {
-                    PhotoPreview(file: file).aspectRatio(1, contentMode: .fit)
-                    Text(file.name).font(.headline)
-                    Text("相机缩略图  ·  " + ByteCountFormatter.string(fromByteCount: Int64(file.size), countStyle: .file)).smallCaption()
-                    if let date = file.date { Text(date.formatted()).smallCaption() }
-                    Button("传入图库查看原片") {
-                        preview = nil
-                        Task { try? await Task.sleep(for: .milliseconds(350)); camera.enqueue([file]) }
-                    }.buttonStyle(GoldButton())
-                }.padding()
-                .toolbar { Button("关闭") { preview = nil } }
+        .fullScreenCover(item: $preview, onDismiss: {
+            openingImage = nil
+            if let file = pendingSave {
+                pendingSave = nil
+                if camera.online { camera.enqueue([file]); selected.remove(file.key) }
+            }
+            if !selected.isEmpty { selecting = true }
+        }) { file in
+            AlbumLightbox(file: file, image: openingImage, items: filtered.map(AlbumPhoto.remote), selected: $selected, more: nextPage) {
+                pendingSave = $0.file
             }
         }
         .onChange(of: filter) { _, _ in selected.removeAll() }
         .onChange(of: query) { _, _ in selected.removeAll() }
         .onChange(of: untransferred) { _, _ in selected.removeAll() }
-        .onChange(of: camera.online) { _, _ in selected.removeAll() }
+        .onChange(of: camera.online) { _, online in
+            selected.removeAll()
+            selecting = false
+            if !online { preview = nil; pendingSave = nil }
+        }
+    }
+
+    private func nextPage() {
+        camera.loadNearEnd(format: filter, query: query, excluding: untransferred ? saved : [])
+    }
+
+    private func refresh() {
+        guard !camera.loading else { return }
+        selected.removeAll()
+        selecting = false
+        camera.refresh()
     }
 
     private var browser: some View {
         let displayed = filtered
         let imported = saved
-        let chosen = displayed.filter { selected.contains($0.id) }
-        return VStack(spacing: 13) {
+        let chosen = displayed.filter { selected.contains($0.key) }
+        return VStack(spacing: 9) {
             HStack {
                 if camera.simulated { Label("演示相机", systemImage: "play.circle") }
                 else { Text(camera.info?.model ?? "") }
@@ -92,54 +113,51 @@ struct CardBrowser: View {
                 }
                 Spacer()
                 if camera.loading { ProgressView().controlSize(.small) }
-                Text("\(displayed.count) 张").foregroundStyle(Color.subtle)
-                Button(!displayed.isEmpty && chosen.count == displayed.count ? "取消全选" : "全选已加载") {
-                    selected = chosen.count == displayed.count ? [] : Set(displayed.map(\.id))
+                Text("\(displayed.count) 张\(camera.more ? "+" : "")").foregroundStyle(Color.subtle).monospacedDigit()
+                if selecting {
+                    Button(!displayed.isEmpty && chosen.count == displayed.count ? "取消全选" : "全选已加载") {
+                        selected = chosen.count == displayed.count ? [] : Set(displayed.map(\.key))
+                    }.disabled(displayed.isEmpty)
                 }
-            }.font(.subheadline).padding(.horizontal, 18)
-            ScrollView {
-                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 3), count: 3), spacing: 3) {
-                    ForEach(displayed) { file in
-                        let checked = selected.contains(file.id)
-                        Button {
-                            if checked { selected.remove(file.id) } else { selected.insert(file.id) }
-                        } label: {
-                            PhotoPreview(file: file).aspectRatio(1, contentMode: .fit)
-                                .overlay(alignment: .topTrailing) {
-                                    Image(systemName: checked ? "checkmark.circle.fill" : "circle")
-                                        .foregroundStyle(checked ? Color.gold : .white)
-                                        .font(.title3).background(.black.opacity(0.45), in: Circle()).padding(7)
-                                }
-                                .overlay(alignment: .bottomLeading) {
-                                    HStack(spacing: 4) {
-                                        Text(file.ext)
-                                        if imported.contains(file.key) { Image(systemName: "checkmark") }
-                                    }.font(.caption2.bold()).foregroundStyle(.white).padding(5)
-                                        .background(.black.opacity(0.6), in: .rect(cornerRadius: 5)).padding(6)
-                                }
-                                .overlay { if checked { Rectangle().strokeBorder(Color.gold, lineWidth: 2) } }
-                        }
-                        .contextMenu { Button("预览缩略图") { preview = file } }
-                        .accessibilityLabel(file.name).accessibilityAddTraits(checked ? .isSelected : [])
+            }.font(.subheadline).padding(.horizontal, 18).frame(minHeight: 30)
+            AlbumGrid(photos: displayed.map(AlbumPhoto.remote), columns: 3, local: false, imported: imported, selecting: selecting, selected: $selected,
+                     active: preview == nil && !camera.queueVisible && routes.panel == nil,
+                     loading: camera.loading, canPage: camera.more && camera.galleryError == nil, camera: camera,
+                     show: { openingImage = $1; preview = $0 }, more: nextPage, reload: refresh)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .overlay {
+                    if displayed.isEmpty && camera.galleryError == nil {
+                        if camera.loading || camera.more {
+                            VStack(spacing: 10) {
+                                ProgressView()
+                                Text(query.isEmpty && filter == .all && !untransferred ? "正在读取相册" : "正在存储卡中查找")
+                                    .smallCaption()
+                            }.allowsHitTesting(false)
+                        } else { Text("暂时没有符合条件的照片").smallCaption().allowsHitTesting(false) }
                     }
                 }
-                if let problem = camera.galleryError {
-                    EmptyPanel(symbol: "exclamationmark.circle", title: "读取暂停", message: problem, actionTitle: "重试") { camera.refresh() }
-                } else if camera.more && !camera.loading {
-                    Button("继续加载") { camera.refresh(next: true) }.padding()
-                } else if displayed.isEmpty && !camera.loading {
-                    Text("暂时没有符合条件的照片").smallCaption().padding(40)
-                }
-            }.refreshable { selected.removeAll(); camera.refresh() }.scrollDismissesKeyboard(.immediately)
-            if !chosen.isEmpty {
-                let size = chosen.reduce(Int64(0)) { $0 + Int64($1.size) }
-                Button("传入图库  ·  \(chosen.count) 张  \(ByteCountFormatter.string(fromByteCount: size, countStyle: .file))") {
-                    camera.enqueue(chosen)
-                    selected.removeAll()
-                }.buttonStyle(GoldButton()).padding(.horizontal, 16).padding(.bottom, 10)
-                    .accessibilityIdentifier("download-selected")
+            if let problem = camera.galleryError {
+                HStack {
+                    Text(problem).font(.footnote).lineLimit(3)
+                    Button("重试", action: refresh)
+                }.padding(.horizontal, 16)
+            }
+            if selecting {
+                Group {
+                    if !chosen.isEmpty {
+                        let size = chosen.reduce(Int64(0)) { $0 + Int64($1.size) }
+                        Button("传入图库  ·  \(chosen.count) 张  \(ByteCountFormatter.string(fromByteCount: size, countStyle: .file))") {
+                            camera.enqueue(chosen)
+                            selected.removeAll()
+                            selecting = false
+                        }.buttonStyle(GoldButton())
+                        .accessibilityIdentifier("download-selected")
+                    } else {
+                        Text("横向滑动选片，停在边缘继续滚动").smallCaption().frame(maxWidth: .infinity)
+                    }
+                }.frame(height: 52).padding(.horizontal, 16).padding(.bottom, 5)
             } else {
-                Text("轻点选片，长按预览  ·  原文件保留在相机中").smallCaption().padding(.bottom, 10)
+                Text("轻点看大图  ·  点「选择」后可滑动多选").smallCaption().padding(.bottom, 5)
             }
         }
     }
@@ -184,7 +202,7 @@ struct QueueView: View {
                                     if camera.reconnecting { Button("取消重连") { camera.disconnect(abrupt: true) } }
                                     else if camera.downloading { Button("全部暂停") { camera.pauseAll() } }
                                     else if camera.online { Button("继续 / 重试") { camera.resumeAll() } }
-                                    else { Button("重新连接") { dismiss(); routes.connect() } }
+                                    else { Button("重新连接") { dismiss(); routes.quickConnect(camera) } }
                                 }
                             }
                             if camera.reconnecting {
@@ -192,6 +210,7 @@ struct QueueView: View {
                                     ProgressView().controlSize(.small)
                                     Text(camera.message ?? "正在恢复连接").font(.subheadline)
                                 }
+                                if camera.waitingForWiFi { Button("已唤醒，立即重试") { camera.retryAfterWake() } }
                             } else if !camera.online, let message = camera.message {
                                 Text(message).font(.footnote).foregroundStyle(Color.orange)
                             }
@@ -235,8 +254,11 @@ struct AutoView: View {
                 Section {
                     if camera.online {
                         Toggle("自动传入新照片", isOn: Binding(get: { camera.auto }, set: camera.setAuto))
+                        if camera.canRememberAutoImport {
+                            Toggle("下次连上这台相机也自动开启", isOn: Binding(get: { camera.rememberAutoImport }, set: camera.rememberAutoImport))
+                        }
                     } else {
-                        Button("先连接相机") { routes.connect() }
+                        Button("先连接相机") { routes.quickConnect(camera) }
                     }
                 } footer: {
                     Text(camera.simulated ? "演示相机只产生样片 JPEG，将忽略格式筛选。" : "仅接收开启后新拍摄的照片。回到前台或重连原相机后会检查漏传的照片，手动断开会停止接收。")

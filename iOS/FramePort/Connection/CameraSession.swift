@@ -12,6 +12,7 @@ actor CameraSession {
     private var events: Task<Void, Never>?
     private var stopped = false
     private(set) var info: CameraInfo?
+    let cardCache = CardPictureCache()
     static let maxPhoto = 160 * 1024 * 1024
 
     init(command: any PTPWire, event: any PTPWire) {

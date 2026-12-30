@@ -2,7 +2,7 @@
 
 [简体中文](README.md) · **English** · [Project overview](../README.en.md) · [Android guide](../Android/README.en.md)
 
-Xingchen (星辰) is a SwiftUI app for iOS 17 and later. The Xcode project and scheme are both named `FramePort`. Version 1.2.1 is build 7. The app uses Core Image for RAW development and keeps its photo library on the device.
+Xingchen (星辰) is a SwiftUI app for iOS 17 and later. The Xcode project and scheme are both named `FramePort`. Version 1.3.0 is build 8. The app uses Core Image for RAW development and keeps its photo library on the device.
 
 ## Run in Xcode
 
@@ -23,7 +23,7 @@ xcodebuild -project FramePort.xcodeproj -scheme FramePort \
 
 Use the same team and bundle identifier to update an existing installation. Deleting the app removes its local library and edits. Under [Apple’s Personal Team rules](https://developer.apple.com/help/account/basics/about-your-developer-account/), a free provisioning profile lasts seven days. The app shows the current expiry under **设备 → 设置与帮助** (Devices → Settings & Help).
 
-The optional [installation helper](安装或续签.command) checks for exactly one paired iPhone 17 Pro, the original `com.wxc.personal.FramePort` identifier and an existing matching Personal Team profile. It does not set up a new device. Use Xcode directly for other models, teams or identifiers.
+The optional [installation helper](安装或续签.command) checks for exactly one paired iPhone 17 Pro, the original `com.wxc.personal.FramePort` identifier and an existing matching development profile. It does not set up a new device. Use Xcode directly for other models, teams or identifiers.
 
 From the `iOS` directory, run `./安装或续签.command --check` to inspect the match without installing. Running the script without `--check` builds and installs over the existing app. If Xcode reuses a profile, its expiry stays the same.
 
@@ -34,18 +34,20 @@ From the `iOS` directory, run `./安装或续签.command --check` to inspect the
 | Files or card reader | Choose **导入照片 → 从文件或读卡器导入**. If Photos returns just the JPEG from a RAW + JPEG pair, select the NEF in Files. |
 | Photos | Select up to 100 images per import in the system picker. |
 | Built-in demo | Select **连接相机 → 没带相机？体验演示相机**. In **遥控** (Remote), tap **开启取景** to practice with the sample images. |
-| Nikon Z50II | [Join the camera’s Wi-Fi](../README.en.md#connect-a-camera), allow Local Network access and tap **已加入 Wi-Fi，连接相机**. If needed, expand **同一局域网或自定义地址** to enter the local IPv4 address. |
+| Nikon Z50II | [Connect to the camera](../README.en.md#connect-a-camera), allow Local Network access and approve the Wi-Fi prompt. Use **扫描机身屏幕** to read the two lines on the camera, **从照片识别** to scan a photo or **手动填写** for manual entry. |
 
-The default PTP/IP endpoint is `192.168.1.1:15740`. Xingchen opens separate command and event connections. It connects only to the address you select. The default build uses iOS Settings to join Wi-Fi. The optional `FRAMEPORT_HOTSPOT=YES` build setting requires the [Hotspot Configuration entitlement](https://developer.apple.com/documentation/networkextension/nehotspotconfigurationmanager) and a matching profile.
+The default PTP/IP endpoint is `192.168.1.1:15740`. Xingchen opens separate command and event connections to the chosen address. The default `FRAMEPORT_HOTSPOT=YES` build requires [Hotspot Configuration](https://developer.apple.com/documentation/networkextension/nehotspotconfigurationmanager) and Access WiFi Information in the signing profile. For a free team or a profile without those capabilities, set `FRAMEPORT_HOTSPOT=NO` in Xcode, join the network in iOS Settings and return to Xingchen.
 
-In **相机相册** (Camera album), tap photos to select them or press and hold to preview one. Tap **传入图库** to start downloading. Each page loads up to 36 items. Search and Select All apply to loaded photos. The per-file limit for camera transfers is 160 MiB.
+In both **相机相册** (Camera album) and **图库** (Library), tap a photo to open it, swipe to move between photos and double-tap or pinch to zoom. Tap **选择** (Select), then drag sideways across photos. Keep your finger down and move up or down to cover multiple rows. Hold at an edge to scroll. Drag back to undo part of the selection or start on a selected photo to deselect a range. Press and hold a photo to preview it while selecting.
+
+The camera album loads more photos as you scroll. If the camera supports partial reads and the NEF contains suitable previews, Xingchen reads an embedded JPEG and requests a larger one on zoom. Downloading the original still gives you the NEF. Search and Select All apply to loaded photos. Tap **传入图库** to import the selection. The per-file limit is 160 MiB.
 
 **边拍边传** (Auto transfer) listens for new photos and checks periodically for missed events. It starts with new RAW files only. You can switch to all photos or JPEG/HEIF. In **遥控**, a lock indicates a read-only control. Available settings depend on the camera mode.
 
 ### If a transfer stops
 
 - Keep Xingchen in the foreground. Downloads take priority over thumbnails, live view and settings refreshes. Switching away stops remote control. The app can finish saving the current file only if iOS grants enough background time.
-- After an unexpected Wi-Fi interruption, the app makes up to four reconnect attempts within 100 seconds when it can identify the original camera. It resumes previously active and queued jobs. Manually paused jobs stay paused.
+- After a Wi-Fi interruption, keep the app in the foreground. It waits for the network and retries with a time limit. It verifies the camera’s identity before resuming previously active and queued jobs. Manually paused jobs stay paused.
 - For partial reads, each successful block advances the checkpoint. Blocks range from 1 to 8 MiB. Before resuming, the app verifies the file and compares up to 16 KiB before the checkpoint. Whole-file transfers and unverified checkpoints restart the current photo.
 - If you reopen the app after it was closed, reconnect to the same camera and choose **继续** (Resume) or **重试** (Retry). The app never replays shutter, focus or settings changes during recovery.
 
@@ -64,7 +66,7 @@ For a finished image with a frame, choose JPEG, HEIC or PNG. For 16-bit TIFF, tu
 
 ## Tests
 
-Choose a dedicated iPhone simulator in Xcode. In the Test navigator, run the suites relevant to your change. [CameraTests](FramePortTests/CameraTests.swift) and [LoopbackTests](FramePortTests/LoopbackTests.swift) exercise commands, busy responses, reconnects, interrupted batches and camera identity checks. The loopback tests can use synthetic data.
+Choose a dedicated iPhone simulator in Xcode. In the Test navigator, run the suites relevant to your change. [CameraTests](FramePortTests/CameraTests.swift) and [LoopbackTests](FramePortTests/LoopbackTests.swift) exercise commands, busy responses, reconnects, interrupted batches and camera identity checks. The loopback tests can use synthetic data. [CameraWiFiTests](FramePortTests/CameraWiFiTests.swift) covers network setup and screen recognition. [CardImageTests](FramePortTests/CardImageTests.swift) covers preview selection.
 
 To run the optional RAW checks, launch the app once and copy the three [sample files](../README.en.md#nef-test-files) into `Documents/FramePortFixtures/` in the app’s simulator data container. With only your test simulator booted, set `NEF_DIR` to the folder containing those files. Run this block from `iOS` with the default bundle identifier.
 

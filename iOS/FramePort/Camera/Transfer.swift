@@ -100,6 +100,15 @@ extension CameraSession {
         guard try await file(entry.id)?.key == entry.key else { throw Note("相机文件已变化，请重新选片。") }
         let url = entry.partial
         let fm = FileManager.default
+        // 预览 JPEG 或回退读取完整原片时已拿到全部字节，确认当前机身文件未换后直接入库。
+        if !entry.dateString.isEmpty, let saved = cardCache.images.object(forKey: entry.key as NSString),
+           saved.kind == .original, saved.bytes.count == total {
+            try Task.checkCancellation()
+            try saved.bytes.write(to: url, options: .atomic)
+            try? fm.removeItem(at: url.appendingPathExtension("offset"))
+            await progress(total)
+            return url
+        }
         if !fm.fileExists(atPath: url.path) {
             guard fm.createFile(atPath: url.path, contents: nil) else { throw Note("未能创建缓存，请检查剩余空间。") }
         }

@@ -18,8 +18,22 @@ actor DemoWire: PTPWire {
     private var cachedFrame: Data?
     private let context = CIContext(options: [.cacheIntermediates: false])
 
+    private var gridBytes = [Int: Data]()
+    private var rawSample = false
+
     init() {
-        album = [Demo.Summit, .Coast, .Night].compactMap { sample in sample.url.flatMap { try? Data(contentsOf: $0) } }
+        let samples = [Demo.Summit, .Coast, .Night].compactMap { sample in sample.url.flatMap { try? Data(contentsOf: $0) } }
+        album = samples
+        #if DEBUG && targetEnvironment(simulator)
+        if ProcessInfo.processInfo.environment["FRAMEPORT_TEST_MANY"] == "1", !samples.isEmpty {
+            album = (0..<81).map { samples[$0 % samples.count] }
+        }
+        if ProcessInfo.processInfo.environment["FRAMEPORT_TEST_CAMERA_NEF"] == "1",
+           let nef = try? Data(contentsOf: URL.documentsDirectory.appending(path: "FramePortFixtures/DSC_0060_DX_Lossless.NEF"), options: .mappedIfSafe) {
+            album = [nef]
+            rawSample = true
+        }
+        #endif
     }
 
     nonisolated func stop() { Task { await self.close() } }
@@ -121,10 +135,15 @@ actor DemoWire: PTPWire {
                     bytes.put(UInt16(0))
                     bytes.put(UInt32(file.count))
                     bytes.append(Data(count: 40))
-                    bytes.ptp(String(format: "DEMO_%04d.JPG", key))
+                    bytes.ptp(rawSample ? "DEMO_0060.NEF" : String(format: "DEMO_%04d.JPG", key))
                     bytes.ptp("20261201T120000")
                 } else if op == 0x100A {
-                    bytes = try render(file, edge: 320, exposure: false)
+                    if rawSample, let range = NEFIndex(file, size: file.count)?.pictures.first { bytes = file.subdata(in: range) }
+                    else if let hit = gridBytes[file.count] { bytes = hit }
+                    else {
+                        bytes = try render(file, edge: 512, exposure: false)
+                        if gridBytes.count < 3 { gridBytes[file.count] = bytes }
+                    }
                 } else if op == 0x101B {
                     let offset = Int(try r.number(UInt32.self)), length = Int(try r.number(UInt32.self))
                     guard offset <= file.count else { reply(id, status: 0x201D); return }

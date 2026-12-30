@@ -48,15 +48,22 @@
 		D6F02EF93345AC84798C7C96 /* Mat.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5337A483FF0DA56610F8D286 /* Mat.swift */; };
 		D78EFAE9E2FAD1004BEBDB7C /* PhotoTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED60C3A57F39903B4F7B3317 /* PhotoTests.swift */; };
 		E319D579185D59BD04B9E8F1 /* CameraStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = FE8CE3D29E07BA6243C312A7 /* CameraStore.swift */; };
+		1604CF2BB6235861806ABF43 /* AlbumLightbox.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2EA2442ACFB81C6A520951A7 /* AlbumLightbox.swift */; };
+		B0369FA95C8544954123E057 /* AlbumGrid.swift in Sources */ = {isa = PBXBuildFile; fileRef = C6E5FB5ABCC39C01AB9AF63F /* AlbumGrid.swift */; };
+		AA209AD19FDD0F4B40EC806B /* CardImage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3250CEF333FEC19D024B8CAC /* CardImage.swift */; };
 		EB1B109B99D2C06785E8C761 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 09DA711560F02C63D55DDC79 /* PrivacyInfo.xcprivacy */; };
 		EC980A0814D123804E52E48F /* PTPWire.swift in Sources */ = {isa = PBXBuildFile; fileRef = D11DA21CC843F6ADFE10ACC0 /* PTPWire.swift */; };
 		ED42596A4E8DC77CFBF5FB51 /* CameraSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = F8984DA3026A33AC976BBCD9 /* CameraSession.swift */; };
 		EF2AD83AE82F4276260D3B1F /* MarkControls.swift in Sources */ = {isa = PBXBuildFile; fileRef = F7D8FED20ADA00D7B197983F /* MarkControls.swift */; };
 		EFBBC65E13C09D04F5DCFCA8 /* ConnectView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 79D89A4227C4A5A3D3DCFFD3 /* ConnectView.swift */; };
+		1DD588EFFC85416397641F13 /* CameraWiFi.swift in Sources */ = {isa = PBXBuildFile; fileRef = E576793635264D07A39C68C2 /* CameraWiFi.swift */; };
+		542F03C1C908440B9BEB45DF /* NetworkCapture.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7DA2414EE0C7404692056D7F /* NetworkCapture.swift */; };
 		F3AECD527392486C2ECE7E02 /* Shot.swift in Sources */ = {isa = PBXBuildFile; fileRef = C15E904FA8D79B8993D090F0 /* Shot.swift */; };
 		F89989EDFC7BCE38928809D5 /* CameraMark.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6C14FF22869C3B52A53B79A8 /* CameraMark.swift */; };
 		FE5FF32DEB704620C834D332 /* EditorView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00CD43FAE0EA048DB12FB955 /* EditorView.swift */; };
 		FF912C1B0AB79CA80FD6196A /* CameraTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D6DBBA2E948157C436FC9377 /* CameraTests.swift */; };
+		327854F3983845F388B9FEA4 /* CameraWiFiTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 586DD02E4BDC4E5FA9612EAD /* CameraWiFiTests.swift */; };
+		062F1020D2CA508236BE4513 /* CardImageTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D9EBFFFC332BC38D4E3D4E05 /* CardImageTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -103,6 +110,8 @@
 		75C7FA02E5F90E2AF25814AD /* ExportView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = ExportView.swift; path = Library/ExportView.swift; sourceTree = "<group>"; };
 		7832ED2D0A3AC00E69042848 /* FramePort.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = FramePort.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		79D89A4227C4A5A3D3DCFFD3 /* ConnectView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = ConnectView.swift; path = Connection/ConnectView.swift; sourceTree = "<group>"; };
+		E576793635264D07A39C68C2 /* CameraWiFi.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CameraWiFi.swift; path = Connection/CameraWiFi.swift; sourceTree = "<group>"; };
+		7DA2414EE0C7404692056D7F /* NetworkCapture.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = NetworkCapture.swift; path = Connection/NetworkCapture.swift; sourceTree = "<group>"; };
 		7AB6A8A5ADD2DCC0DA37B5BB /* LibraryTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = LibraryTests.swift; sourceTree = "<group>"; };
 		837128419E1BF5D04FDD418D /* PTPData.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = PTPData.swift; path = Camera/PTPData.swift; sourceTree = "<group>"; };
 		8A3EF8E52D96CB6AF2054E6E /* FramePortApp.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = FramePortApp.swift; path = App/FramePortApp.swift; sourceTree = "<group>"; };
@@ -119,6 +128,8 @@
 		C97CF9CF8E66B66C12795E53 /* FilmBrowser.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = FilmBrowser.swift; path = Editor/FilmBrowser.swift; sourceTree = "<group>"; };
 		D11DA21CC843F6ADFE10ACC0 /* PTPWire.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = PTPWire.swift; path = Connection/PTPWire.swift; sourceTree = "<group>"; };
 		D6DBBA2E948157C436FC9377 /* CameraTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = CameraTests.swift; sourceTree = "<group>"; };
+		586DD02E4BDC4E5FA9612EAD /* CameraWiFiTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = CameraWiFiTests.swift; sourceTree = "<group>"; };
+		D9EBFFFC332BC38D4E3D4E05 /* CardImageTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = CardImageTests.swift; sourceTree = "<group>"; };
 		D84562C046BA465F71A41026 /* PreviewController.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = PreviewController.swift; path = Editor/PreviewController.swift; sourceTree = "<group>"; };
 		DC91FA9EFAF1BF8BCF5CF83C /* Foundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Foundation.framework; path = Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS14.0.sdk/System/Library/Frameworks/Foundation.framework; sourceTree = DEVELOPER_DIR; };
 		DDBC9CEE2D19CBC2EE8102CA /* CropWindow.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CropWindow.swift; path = Editor/CropWindow.swift; sourceTree = "<group>"; };
@@ -130,6 +141,9 @@
 		FAA6426BE1C95FE6DA05E438 /* Night.jpg */ = {isa = PBXFileReference; includeInIndex = 1; name = Night.jpg; path = Resources/Night.jpg; sourceTree = "<group>"; };
 		FAE44CBD00042FDD10E62CD4 /* Portrait.jpg */ = {isa = PBXFileReference; includeInIndex = 1; name = Portrait.jpg; path = Resources/Portrait.jpg; sourceTree = "<group>"; };
 		FE8CE3D29E07BA6243C312A7 /* CameraStore.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CameraStore.swift; path = Camera/CameraStore.swift; sourceTree = "<group>"; };
+		2EA2442ACFB81C6A520951A7 /* AlbumLightbox.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = AlbumLightbox.swift; path = Library/AlbumLightbox.swift; sourceTree = "<group>"; };
+		C6E5FB5ABCC39C01AB9AF63F /* AlbumGrid.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = AlbumGrid.swift; path = Library/AlbumGrid.swift; sourceTree = "<group>"; };
+		3250CEF333FEC19D024B8CAC /* CardImage.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CardImage.swift; path = Camera/CardImage.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -164,6 +178,8 @@
 			isa = PBXGroup;
 			children = (
 				D6DBBA2E948157C436FC9377 /* CameraTests.swift */,
+				586DD02E4BDC4E5FA9612EAD /* CameraWiFiTests.swift */,
+				D9EBFFFC332BC38D4E3D4E05 /* CardImageTests.swift */,
 				ED60C3A57F39903B4F7B3317 /* PhotoTests.swift */,
 				7AB6A8A5ADD2DCC0DA37B5BB /* LibraryTests.swift */,
 				9AF9739F583C32778927B77A /* LoopbackTests.swift */,
@@ -210,6 +226,9 @@
 				ECE966CE285425DF2DA77703 /* HomeView.swift */,
 				95B02F531007CDB43F9D428D /* Style.swift */,
 				FE8CE3D29E07BA6243C312A7 /* CameraStore.swift */,
+				2EA2442ACFB81C6A520951A7 /* AlbumLightbox.swift */,
+				C6E5FB5ABCC39C01AB9AF63F /* AlbumGrid.swift */,
+				3250CEF333FEC19D024B8CAC /* CardImage.swift */,
 				22F882623B269CDDD011192F /* CardBrowser.swift */,
 				837128419E1BF5D04FDD418D /* PTPData.swift */,
 				13D70861DB5E2FC3B89C965C /* RemoteView.swift */,
@@ -217,6 +236,8 @@
 				58245AC6D886076D4532B8E2 /* BluetoothLink.swift */,
 				F8984DA3026A33AC976BBCD9 /* CameraSession.swift */,
 				79D89A4227C4A5A3D3DCFFD3 /* ConnectView.swift */,
+				E576793635264D07A39C68C2 /* CameraWiFi.swift */,
+				7DA2414EE0C7404692056D7F /* NetworkCapture.swift */,
 				25562D425431515CF639E17D /* DemoWire.swift */,
 				D11DA21CC843F6ADFE10ACC0 /* PTPWire.swift */,
 				00CD43FAE0EA048DB12FB955 /* EditorView.swift */,
@@ -395,6 +416,8 @@
 			buildActionMask = 2147483647;
 			files = (
 				FF912C1B0AB79CA80FD6196A /* CameraTests.swift in Sources */,
+				327854F3983845F388B9FEA4 /* CameraWiFiTests.swift in Sources */,
+				062F1020D2CA508236BE4513 /* CardImageTests.swift in Sources */,
 				D78EFAE9E2FAD1004BEBDB7C /* PhotoTests.swift in Sources */,
 				15F8059A5C9D6ED66B48CD51 /* LibraryTests.swift in Sources */,
 				CF49B3C25B5107BD9965E3D4 /* LoopbackTests.swift in Sources */,
@@ -412,6 +435,9 @@
 				69209EA7A6F9C36D8CB86D57 /* HomeView.swift in Sources */,
 				03E4C123A000A151624597EE /* Style.swift in Sources */,
 				E319D579185D59BD04B9E8F1 /* CameraStore.swift in Sources */,
+				1604CF2BB6235861806ABF43 /* AlbumLightbox.swift in Sources */,
+				B0369FA95C8544954123E057 /* AlbumGrid.swift in Sources */,
+				AA209AD19FDD0F4B40EC806B /* CardImage.swift in Sources */,
 				9B832378DA77C019D2F800A1 /* CardBrowser.swift in Sources */,
 				3A90ECBF36EAD404606BEE0E /* PTPData.swift in Sources */,
 				AF315AEA2A8C554CD4CB54F1 /* RemoteView.swift in Sources */,
@@ -419,6 +445,8 @@
 				23476303D45083F0658B26CA /* BluetoothLink.swift in Sources */,
 				ED42596A4E8DC77CFBF5FB51 /* CameraSession.swift in Sources */,
 				EFBBC65E13C09D04F5DCFCA8 /* ConnectView.swift in Sources */,
+				1DD588EFFC85416397641F13 /* CameraWiFi.swift in Sources */,
+				542F03C1C908440B9BEB45DF /* NetworkCapture.swift in Sources */,
 				71D4B2AA50142016BF49858A /* DemoWire.swift in Sources */,
 				EC980A0814D123804E52E48F /* PTPWire.swift in Sources */,
 				FE5FF32DEB704620C834D332 /* EditorView.swift in Sources */,
@@ -473,11 +501,11 @@
 			buildSettings = {
 				CLANG_ENABLE_OBJC_WEAK = NO;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 7;
+				CURRENT_PROJECT_VERSION = 8;
 				GENERATE_INFOPLIST_FILE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @loader_path/Frameworks";
-				MARKETING_VERSION = 1.2.1;
+				MARKETING_VERSION = 1.3.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.wxc.personal.FramePortUITests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;
@@ -498,11 +526,11 @@
 				BUNDLE_LOADER = "$(TEST_HOST)";
 				CLANG_ENABLE_OBJC_WEAK = NO;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 7;
+				CURRENT_PROJECT_VERSION = 8;
 				GENERATE_INFOPLIST_FILE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @loader_path/Frameworks";
-				MARKETING_VERSION = 1.2.1;
+				MARKETING_VERSION = 1.3.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.wxc.personal.FramePortTests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;
@@ -579,11 +607,11 @@
 				CLANG_ENABLE_OBJC_WEAK = NO;
 				CODE_SIGN_ENTITLEMENTS = "$(FRAMEPORT_ENTITLEMENTS_$(FRAMEPORT_HOTSPOT))";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 7;
+				CURRENT_PROJECT_VERSION = 8;
 				ENABLE_USER_SCRIPT_SANDBOXING = YES;
 				FRAMEPORT_ENTITLEMENTS_YES = FramePort/Hotspot.entitlements;
 				FRAMEPORT_FLAGS_YES = HOTSPOT;
-				FRAMEPORT_HOTSPOT = NO;
+				FRAMEPORT_HOTSPOT = YES;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = FramePort/Info.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = "星辰";
@@ -595,7 +623,7 @@
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = UIInterfaceOrientationPortrait;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @loader_path/Frameworks";
-				MARKETING_VERSION = 1.2.1;
+				MARKETING_VERSION = 1.3.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.wxc.personal.FramePort;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;
@@ -615,11 +643,11 @@
 				BUNDLE_LOADER = "$(TEST_HOST)";
 				CLANG_ENABLE_OBJC_WEAK = NO;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 7;
+				CURRENT_PROJECT_VERSION = 8;
 				GENERATE_INFOPLIST_FILE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @loader_path/Frameworks";
-				MARKETING_VERSION = 1.2.1;
+				MARKETING_VERSION = 1.3.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.wxc.personal.FramePortTests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;
@@ -639,11 +667,11 @@
 			buildSettings = {
 				CLANG_ENABLE_OBJC_WEAK = NO;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 7;
+				CURRENT_PROJECT_VERSION = 8;
 				GENERATE_INFOPLIST_FILE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @loader_path/Frameworks";
-				MARKETING_VERSION = 1.2.1;
+				MARKETING_VERSION = 1.3.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.wxc.personal.FramePortUITests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;
@@ -727,11 +755,11 @@
 				CLANG_ENABLE_OBJC_WEAK = NO;
 				CODE_SIGN_ENTITLEMENTS = "$(FRAMEPORT_ENTITLEMENTS_$(FRAMEPORT_HOTSPOT))";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 7;
+				CURRENT_PROJECT_VERSION = 8;
 				ENABLE_USER_SCRIPT_SANDBOXING = YES;
 				FRAMEPORT_ENTITLEMENTS_YES = FramePort/Hotspot.entitlements;
 				FRAMEPORT_FLAGS_YES = HOTSPOT;
-				FRAMEPORT_HOTSPOT = NO;
+				FRAMEPORT_HOTSPOT = YES;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = FramePort/Info.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = "星辰";
@@ -743,7 +771,7 @@
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = UIInterfaceOrientationPortrait;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @loader_path/Frameworks";
-				MARKETING_VERSION = 1.2.1;
+				MARKETING_VERSION = 1.3.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.wxc.personal.FramePort;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;

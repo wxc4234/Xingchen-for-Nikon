@@ -218,11 +218,172 @@ final class WalkthroughTests: XCTestCase {
         XCTAssertEqual(overlay.value as? String, initial)
     }
 
+    func testCameraWiFiSetup() {
+        app.launch()
+        tap("connect-camera")
+        XCTAssertTrue(app.buttons["scan-wifi"].waitForExistence(timeout: 5))
+        snapshot("NewConnection")
+        tap("路由器 STA")
+        XCTAssertTrue(app.textFields["router-ip"].waitForExistence(timeout: 4))
+        XCTAssertFalse(app.buttons["router-connect"].isEnabled)
+        snapshot("STANetwork")
+        tap("相机直连 AP")
+        tap("manual-wifi")
+        let field = app.textFields["camera-ssid"]
+        XCTAssertTrue(field.waitForExistence(timeout: 4))
+        XCTAssertFalse(app.buttons["join-camera"].isEnabled)
+        field.tap()
+        field.typeText("Z50II_TEST")
+        let password = app.secureTextFields.firstMatch
+        XCTAssertTrue(password.waitForExistence(timeout: 3))
+        password.tap()
+        password.typeText("sampleonly")
+        XCTAssertTrue(app.buttons["join-camera"].isEnabled)
+        snapshot("NetworkForm")
+        tap("返回")
+        XCTAssertTrue(app.buttons["scan-wifi"].waitForExistence(timeout: 4))
+        tap("standby-guide")
+        app.swipeUp()
+        XCTAssertTrue(app.staticTexts["待机后半按快门"].waitForExistence(timeout: 4))
+        snapshot("WakeGuide")
+        tap("demo-camera")
+        XCTAssertTrue(app.staticTexts["演示模式"].waitForExistence(timeout: 10))
+    }
+
+    func testLibrarySweepAndLightbox() {
+        app.launch()
+        tap("导入照片")
+        tap("体验 4 张内置样片")
+        let grid = app.collectionViews["library-grid"]
+        let last = grid.cells.element(boundBy: 2)
+        XCTAssertTrue(last.waitForExistence(timeout: 12))
+        snapshot("LibraryBrowse")
+        tap("选择")
+        let first = grid.cells.element(boundBy: 0)
+        let center = CGVector(dx: 0.5, dy: 0.5)
+        first.coordinate(withNormalizedOffset: center).press(forDuration: 0.08, thenDragTo: last.coordinate(withNormalizedOffset: center),
+                                                         withVelocity: .slow, thenHoldForDuration: 0.10)
+        XCTAssertTrue(app.staticTexts["已选 3 张"].waitForExistence(timeout: 4))
+        snapshot("LibrarySweep")
+        last.press(forDuration: 0.6)
+        XCTAssertTrue(app.buttons["取消选中"].waitForExistence(timeout: 6))
+        tap("取消选中")
+        tap("返回图库")
+        XCTAssertTrue(app.staticTexts["已选 2 张"].waitForExistence(timeout: 4))
+        tap("取消")
+        first.tap()
+        let quality = app.staticTexts["camera-detail-quality"]
+        let loaded = expectation(for: NSPredicate(format: "label CONTAINS '图库原片'"), evaluatedWith: quality)
+        wait(for: [loaded], timeout: 8)
+        snapshot("LibraryPreview")
+        app.swipeLeft()
+        tap("编辑照片")
+        XCTAssertTrue(app.buttons["tool-调节"].waitForExistence(timeout: 8))
+        tap("完成编辑")
+        XCTAssertTrue(grid.waitForExistence(timeout: 5))
+    }
+
+    func testCameraNEFPreviewWhenProvided() throws {
+        app.launchEnvironment["FRAMEPORT_TEST_CAMERA_NEF"] = "1"
+        app.launch()
+        demo()
+        tap("tab-相机相册")
+        if app.cells["DEMO_0003.JPG"].exists { throw XCTSkip("未提供无损 NEF 样片") }
+        let photo = app.cells["DEMO_0060.NEF"]
+        XCTAssertTrue(photo.waitForExistence(timeout: 6))
+        snapshot("NEFPage")
+        photo.tap()
+        let quality = app.staticTexts["camera-detail-quality"]
+        let preview = expectation(for: NSPredicate(format: "label CONTAINS '1620 × 1080'"), evaluatedWith: quality)
+        wait(for: [preview], timeout: 9)
+        snapshot("NEFPreview")
+        let center = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.44))
+        center.doubleTap()
+        let full = expectation(for: NSPredicate(format: "label CONTAINS '5568 × 3712'"), evaluatedWith: quality)
+        wait(for: [full], timeout: 9)
+        snapshot("NEFZoom")
+        tap("传入这张原片")
+        XCTAssertTrue(app.staticTexts["已完成 1 / 1"].waitForExistence(timeout: 12))
+        tap("去图库修图")
+        XCTAssertTrue(app.cells["DEMO_0060.NEF"].waitForExistence(timeout: 8))
+    }
+
+    func testCameraSweep() {
+        app.launchEnvironment["FRAMEPORT_TEST_MANY"] = "1"
+        app.launch()
+        demo()
+        tap("tab-相机相册")
+        let first = app.cells["DEMO_0081.JPG"]
+        let third = app.cells["DEMO_0079.JPG"]
+        XCTAssertTrue(first.waitForExistence(timeout: 8))
+        snapshot("Browse")
+        tap("选择")
+        let center = CGVector(dx: 0.5, dy: 0.5)
+        let start = first.coordinate(withNormalizedOffset: center)
+        let end = third.coordinate(withNormalizedOffset: center)
+        start.press(forDuration: 0.08, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.15)
+        snapshot("Sweep")
+        XCTAssertTrue(app.staticTexts["已选 3 张"].waitForExistence(timeout: 3))
+        end.press(forDuration: 0.08, thenDragTo: start, withVelocity: .slow, thenHoldForDuration: 0.12)
+        XCTAssertTrue(app.staticTexts["已选 0 张"].waitForExistence(timeout: 3))
+        let grid = app.collectionViews["camera-grid"]
+        XCTAssertTrue(grid.exists)
+        let edge = grid.coordinate(withNormalizedOffset: CGVector(dx: 0.93, dy: 0.99))
+        let row = Int((grid.frame.height - 135) / (grid.frame.width / 3))
+        let anchor = app.cells[String(format: "DEMO_%04d.JPG", 81 - max(0, row) * 3)]
+        XCTAssertTrue(anchor.isHittable)
+        anchor.coordinate(withNormalizedOffset: center).press(forDuration: 0.08, thenDragTo: edge, withVelocity: .slow, thenHoldForDuration: 3.5)
+        snapshot("EdgeSweep")
+        XCTAssertTrue(app.buttons["download-selected"].exists)
+        XCTAssertFalse(first.exists && first.isHittable)
+        let count = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH '已选 '")).firstMatch.label
+        XCTAssertGreaterThan(Int(count.filter { $0.isNumber }) ?? 0, 30)
+        XCTAssertFalse(app.buttons["继续加载"].exists)
+        tap("取消")
+        XCTAssertFalse(app.buttons["download-selected"].exists)
+        XCTAssertTrue(app.buttons["选择"].exists)
+        grid.swipeUp()
+        grid.swipeUp()
+        grid.swipeUp()
+        snapshot("NextPage")
+        XCTAssertTrue(app.staticTexts["81 张"].waitForExistence(timeout: 6))
+    }
+
+    func testCameraLoupe() {
+        app.launch()
+        demo()
+        tap("tab-相机相册")
+        let tile = app.cells["DEMO_0003.JPG"]
+        XCTAssertTrue(tile.waitForExistence(timeout: 8))
+        tile.tap()
+        let quality = app.staticTexts["camera-detail-quality"]
+        let detail = NSPredicate(format: "label CONTAINS '原片预览'")
+        let loaded = expectation(for: detail, evaluatedWith: quality)
+        wait(for: [loaded], timeout: 8)
+        snapshot("LargePreview")
+        let center = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.44))
+        center.doubleTap()
+        XCTAssertTrue(app.staticTexts["双击还原，再左右滑动切换照片"].waitForExistence(timeout: 4))
+        snapshot("ZoomPreview")
+        center.doubleTap()
+        XCTAssertTrue(app.staticTexts["左右滑动切换 · 双击或捏合放大"].waitForExistence(timeout: 4))
+        app.swipeLeft()
+        XCTAssertTrue(app.staticTexts["DEMO_0002.JPG"].waitForExistence(timeout: 4))
+        tap("选中这张")
+        tap("下一张")
+        XCTAssertTrue(app.staticTexts["DEMO_0001.JPG"].waitForExistence(timeout: 4))
+        tap("选中这张")
+        tap("返回相机相册")
+        XCTAssertTrue(app.staticTexts["已选 2 张"].waitForExistence(timeout: 4))
+        XCTAssertTrue(app.buttons["download-selected"].exists)
+    }
+
     func testDemoTransferAndBatch() {
         app.launch()
         demo()
         tap("tab-相机相册")
-        XCTAssertTrue(app.buttons["DEMO_0001.JPG"].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.cells["DEMO_0001.JPG"].waitForExistence(timeout: 8))
+        tap("选择")
         tap("全选已加载")
         snapshot("Card")
         tap("download-selected")
@@ -278,7 +439,8 @@ final class WalkthroughTests: XCTestCase {
         XCTAssertTrue(app.buttons["撤销上次批量调整"].waitForExistence(timeout: 5))
         tap("撤销上次批量调整")
         tap("撤销批量调整")
-        tap("海风.jpg")
+        app.cells["海风.jpg"].tap()
+        tap("编辑照片")
         tap("tool-水印")
         snapshot("RestoredMark")
         XCTAssertTrue(app.buttons["4:3"].isSelected)
@@ -329,7 +491,7 @@ final class WalkthroughTests: XCTestCase {
         tap("拍摄")
         XCTAssertTrue(app.staticTexts["已生成演示照片"].waitForExistence(timeout: 8))
         tap("tab-相机相册")
-        XCTAssertTrue(app.buttons["DEMO_0004.JPG"].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.cells["DEMO_0004.JPG"].waitForExistence(timeout: 8))
     }
 
     func testRawWhenProvided() throws {

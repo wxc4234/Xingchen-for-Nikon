@@ -120,7 +120,7 @@ struct RemoteView: View {
                     }.font(.subheadline).foregroundStyle(Color.subtle)
                     if !info.canShoot { Text("当前连接未开放遥控快门").smallCaption() }
                 } else {
-                    EmptyPanel(symbol: "viewfinder", title: "把 iPhone 变成取景器", message: "连接后可以取景、调整相机开放的参数，也可以设置倒计时与间隔拍摄。", actionTitle: "连接相机") { routes.connect() }
+                    EmptyPanel(symbol: "viewfinder", title: "把 iPhone 变成取景器", message: "连接后可以取景、调整相机开放的参数，也可以设置倒计时与间隔拍摄。", actionTitle: "连接相机") { routes.quickConnect(camera) }
                         .padding(.top, 75)
                 }
             }.padding(.horizontal, 18).padding(.top, 12).padding(.bottom, 20)

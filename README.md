@@ -6,6 +6,8 @@ Wireless photo transfer and NEF editing for the Nikon Z50II on iOS and Android.
 
 星辰是一款面向尼康 Z50II 的原生摄影助手。通过 Wi-Fi 批量传图，或从读卡器导入 RAW 原片，在手机上显影、调色并添加拍摄参数水印。照片和编辑记录保存在本机，无需注册或自建服务。
 
+**[版本说明](https://github.com/wxc4234/Xingchen-for-Nikon/releases/tag/v1.3.0)**　[iOS 1.3.0 安装指南](iOS/README.md#安装更新与续签) · [下载 Android 1.1.0 APK](https://github.com/wxc4234/Xingchen-for-Nikon/releases/download/v1.3.0/Xingchen-1.1.0.apk)
+
 [快速体验](#快速体验) · [iOS 开发说明](iOS/README.md) · [Android 开发说明](Android/README.md) · [许可范围](#许可范围)
 
 <p align="center">
@@ -26,13 +28,23 @@ Wireless photo transfer and NEF editing for the Nikon Z50II on iOS and Android.
 
 | 任务 | 功能 |
 | --- | --- |
-| 从相机选片 | Wi-Fi 上的 PTP/IP 双通道会话、按格式筛选、多选下载、边拍边传。支持分段读取的机身可以校验断点后续传。 |
+| 从相机选片 | Wi-Fi 直连或同一路由器连接，滚动自动加载、放大检查对焦、跨行滑选、批量传图、边拍边传。支持分段读取的机身可以校验断点后续传。 |
 | 遥控拍摄 | 按机身返回的能力显示取景、对焦、快门、ISO、光圈、白平衡和曝光补偿。 |
 | 处理 NEF | 在 RAW 显影和内嵌的机内预览之间切换。iOS 使用 Core Image，Android 使用 LibRaw。支持导出原件与 16 位 TIFF，具体限制见各平台说明。 |
 | 本地修图 | 19 款滤镜、导入三维 `.cube`、可撤销的一键优化、滑动预览、自由裁切和批量调整。 |
 | 输出成片 | 从每张照片读取机型、焦距、光圈、快门和 ISO，搭配 9 款字体和 6 种字色。可导出 JPEG、PNG 或主动分享到其他应用。 |
 
-**连接提示**　先在手机系统里加入相机的 Wi-Fi，再回到星辰连接。批量传原片时请保持前台。蓝牙用于发现、重连和读取公开的设备信息，不支持通过蓝牙传原片、唤醒热点或完成 SnapBridge 专有配对。
+### 第一次连接
+
+1. Z50II 的 C 固件 1.10 起，可在「网络菜单 → 连接至智能设备 → Wi-Fi 连接（AP mode）→ [Wi-Fi 始终开启](https://onlinemanual.nikonimglib.com/z50II/zh-cn/80-06.html)」选 ON。若待机后热点消失，半按快门唤醒机身。
+2. 打开「设备 → 连接相机」。iOS 点「扫描机身屏幕」识别网络名和密码，核对后点「连接并记住」。Android 点「加入并记住相机 Wi-Fi」填入机身显示的信息。按系统提示允许加入，以后可点「一键连接」。
+3. 家里有路由器时，也可以让相机和手机接入同一 Wi-Fi，在「路由器 STA」里填机身显示的局域网 IPv4 地址。
+
+相机相册与图库都可以轻点看大图、左右切换、双击或捏合放大。点「选择」后横向划过照片，保持按住再上下移动可跨行选片。停在上沿或下沿会自动滚动。沿原路划回会恢复划过前的选择，从已选照片起划可批量取消。
+
+相机相册接近底部时会自动加载下一页。机身支持分段读取且 NEF 含有对应预览时，先读取内嵌 JPEG，放大时再取高清版本。下载的原件仍是 NEF。
+
+批量传原片时请保持前台。蓝牙用于发现、重连和读取公开的设备信息，不支持通过蓝牙传原片、唤醒热点或完成 SnapBridge 专有配对。
 
 **验证范围**　已使用 [Z50II 公开样本](https://github.com/Himura2la/z50_2-raws) 验证无损压缩、高效率★、高效率 NEF，并通过本地模拟相机测试忙碌重试、传输中断、恢复后原件一致性与换机拦截。
 
@@ -47,7 +59,7 @@ cd Xingchen-for-Nikon
 
 用 Xcode 打开 [iOS/FramePort.xcodeproj](iOS/FramePort.xcodeproj)，选中 `FramePort` 方案与 iPhone 模拟器后运行。首次安装到自己的手机时，请在 Signing & Capabilities 选择自己的团队，并设置可用的独立 Bundle ID。已有安装如果要保留图库，请沿用原标识和签名团队。
 
-[安装或续签脚本](iOS/安装或续签.command) 只适配原项目的 Bundle ID、iPhone 17 Pro 和已有个人团队配置，其他设备或自定义标识请直接用 Xcode 运行。详见 [iOS 构建、签名与测试](iOS/README.md)。
+[安装或续签脚本](iOS/安装或续签.command) 只适配原项目的 Bundle ID、iPhone 17 Pro 和已有匹配的开发签名配置，其他设备或自定义标识请直接用 Xcode 运行。详见 [iOS 构建、签名与测试](iOS/README.md)。
 
 ### Android 10 及以上
 

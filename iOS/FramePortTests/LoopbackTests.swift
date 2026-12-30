@@ -11,7 +11,12 @@ private actor BatchTrace {
     var sessions = 0
     var commands = [UInt16]()
     let swap: Bool
-    init(swap: Bool) { self.swap = swap }
+    let injectProblems: Bool
+    var bytesRead = [UInt32: Int]()
+    init(swap: Bool, injectProblems: Bool = true) {
+        self.swap = swap
+        self.injectProblems = injectProblems
+    }
     func identify() -> String {
         sessions += 1
         return swap && sessions > 1 ? "NEXT" : "PEER"
@@ -19,6 +24,8 @@ private actor BatchTrace {
     func record(_ code: UInt16) { commands.append(code) }
     func read(_ key: UInt32, offset: Int, count: Int) -> Intervention {
         starts[key, default: []].append(offset)
+        bytesRead[key, default: 0] += count
+        if !injectProblems { return .ok }
         if key == 3 && !busy { busy = true; return .busy }
         if key == 2 && offset > 0 && !cut { cut = true; return .cut }
         if key == 1 && count > 2 * 1024 * 1024 { reject = true; return .reject }
@@ -181,7 +188,7 @@ private final class LoopbackPeer: @unchecked Sendable {
 }
 
 final class LoopbackTests: XCTestCase {
-    // NWListener.cancel 异步释放固定端口。等待取消完成，避免下一用例偶发 Address already in use。
+    // 每个用例使用独立的本机临时端口，与其他平台的模拟相机隔离。等待异步取消完成。
     private func closeAfterTest(_ listener: NWListener) {
         addTeardownBlock {
             await withCheckedContinuation { (end: CheckedContinuation<Void, Never>) in
@@ -195,7 +202,7 @@ final class LoopbackTests: XCTestCase {
 
     func testSlowProgressSurvivesThenTimeout() async throws {
         let params = NWParameters.tcp
-        params.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: 15740)
+        params.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
         params.allowLocalEndpointReuse = true
         let listener = try NWListener(using: params)
         closeAfterTest(listener)
@@ -219,7 +226,8 @@ final class LoopbackTests: XCTestCase {
         }
         listener.start(queue: queue)
         await fulfillment(of: [ready], timeout: 5)
-        let wire = CameraTCP(host: "127.0.0.1")
+        let port = try XCTUnwrap(listener.port)
+        let wire = CameraTCP(host: "127.0.0.1", port: port)
         defer { wire.stop() }
         wire.start()
         let start = ContinuousClock.now
@@ -262,7 +270,7 @@ final class LoopbackTests: XCTestCase {
         let batch = samples
         let trace = BatchTrace(swap: swap)
         let params = NWParameters.tcp
-        params.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: 15740)
+        params.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
         params.allowLocalEndpointReuse = true
         let listener = try NWListener(using: params)
         closeAfterTest(listener)
@@ -275,10 +283,14 @@ final class LoopbackTests: XCTestCase {
         }
         listener.start(queue: queue)
         await fulfillment(of: [ready], timeout: 5)
+        let port = try XCTUnwrap(listener.port)
         let index = URL.temporaryDirectory.appending(path: UUID().uuidString)
         let tasks = URL.temporaryDirectory.appending(path: UUID().uuidString)
         let library = Library(catalog: index)
-        let store = CameraStore(library: library, queueURL: tasks, createSession: { _ in CameraSession(host: "127.0.0.1") })
+        let wifi = CameraWiFiDouble()
+        let network = CameraNetwork(ssid: "Z50II_TEST", password: "Sample-Only")
+        let store = CameraStore(library: library, queueURL: tasks, wifi: wifi, vault: .init(account: UUID().uuidString),
+                                createSession: { _ in CameraSession(command: CameraTCP(host: "127.0.0.1", port: port), event: CameraTCP(host: "127.0.0.1", port: port)) })
         defer {
             store.disconnect(abrupt: true)
             let fm = FileManager.default
@@ -290,9 +302,14 @@ final class LoopbackTests: XCTestCase {
             try? fm.removeItem(at: tasks)
             try? fm.removeItem(at: index)
         }
-        store.connect()
+        store.connect(network: network, remember: false)
         try await waitFor { store.files.count == 3 }
         XCTAssertEqual(store.info?.serial, "PEER")
+        let startup = await trace.commands
+        let firstPreview = try XCTUnwrap(startup.firstIndex(of: 0x100A))
+        XCTAssertLessThan(firstPreview, startup.firstIndex(of: 0x1014) ?? startup.count)
+        XCTAssertNotNil(store.connectionTime)
+        XCTAssertNotNil(store.previewTime)
         let items = store.files
         store.applicationActive(false)
         XCTAssertTrue(store.online)
@@ -301,6 +318,17 @@ final class LoopbackTests: XCTestCase {
         store.applicationActive(true)
         store.enqueue(Array(items.prefix(2)), show: false)
         try await waitFor { store.reconnecting }
+        // 传输中断后，手机先离开热点。确认只请求一次系统加入，不向错误的网络握手。
+        wifi.route = .offline
+        try await waitFor { store.waitingForWiFi }
+        wifi.route = .other
+        try await Task.sleep(for: .milliseconds(750))
+        let beforeWake = await trace.sessions
+        XCTAssertEqual(beforeWake, 1)
+        XCTAssertEqual(wifi.joins, [false])
+        XCTAssertTrue(store.reconnecting)
+        wifi.route = .ready
+        if swap { store.retryAfterWake() }
         let restored = CameraStore(library: library, queueURL: tasks)
         XCTAssertEqual(restored.jobs.map(\.file.id), [1, 2])
         XCTAssertTrue(restored.jobs.allSatisfy { $0.state == .paused })
@@ -346,6 +374,60 @@ final class LoopbackTests: XCTestCase {
         XCTAssertFalse(store.online || store.connecting)
     }
 
+    func testZ50IIPreviewFrameRangesWhenProvided() async throws {
+        let folder = URL.documentsDirectory.appending(path: "FramePortFixtures")
+        let names = ["DSC_0060_DX_Lossless.NEF", "DSC_0061_DX_HE_Star.NEF", "DSC_0062_DX_HE.NEF"]
+        guard names.allSatisfy({ FileManager.default.fileExists(atPath: folder.appending(path: $0).path) }) else {
+            throw XCTSkip("未提供可选的三种 Z50II NEF 样片")
+        }
+        let samples = try Dictionary(uniqueKeysWithValues: names.enumerated().map { i, name in
+            (UInt32(i + 1), try Data(contentsOf: folder.appending(path: name)))
+        })
+        let trace = BatchTrace(swap: false, injectProblems: false)
+        let params = NWParameters.tcp
+        params.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
+        let listener = try NWListener(using: params)
+        closeAfterTest(listener)
+        let ready = expectation(description: "preview listener")
+        listener.stateUpdateHandler = { if case .ready = $0 { ready.fulfill() } }
+        let queue = DispatchQueue(label: "FramePort.test.preview")
+        listener.newConnectionHandler = { connection in
+            connection.start(queue: queue)
+            Task { await LoopbackPeer(connection, Data(), batch: samples, trace: trace).serve() }
+        }
+        listener.start(queue: queue)
+        await fulfillment(of: [ready], timeout: 5)
+        let port = try XCTUnwrap(listener.port)
+        let camera = CameraSession(command: CameraTCP(host: "127.0.0.1", port: port), event: CameraTCP(host: "127.0.0.1", port: port))
+        defer { camera.abort() }
+        _ = try await camera.begin(guid: UUID(), disconnected: {})
+        for key: UInt32 in [1, 2, 3] {
+            let file = try await camera.file(key)
+            let entry = try XCTUnwrap(file)
+            let grid = try await camera.gridPhoto(entry)
+            let image = try XCTUnwrap(grid.flatMap { UIImage(data: $0) })
+            XCTAssertEqual(image.size.width, 640)
+            let medium = try await camera.picture(entry)
+            let previewBytes = await trace.bytesRead[key] ?? 0
+            XCTAssertEqual(medium.image.size, CGSize(width: 1620, height: 1080))
+            XCTAssertEqual(medium.kind, .embedded)
+            XCTAssertTrue(medium.finer)
+            XCTAssertLessThan(previewBytes, 1_500_000)
+            let full = try await camera.picture(entry, fine: true)
+            let total = await trace.bytesRead[key] ?? 0
+            XCTAssertEqual(full.image.size, CGSize(width: 5568, height: 3712))
+            XCTAssertFalse(full.finer)
+            XCTAssertLessThan(total, 5_000_000)
+            XCTAssertLessThan(total, Int(entry.size) / 2)
+            _ = try await camera.picture(entry, fine: true)
+            let again = await trace.bytesRead[key]
+            XCTAssertEqual(again, total)
+            print("CARD PREVIEW", key, "preview", previewBytes, "through zoom", total, "raw", entry.size)
+        }
+        let commands = await trace.commands
+        XCTAssertFalse(commands.contains(0x1009))
+    }
+
     func testFragmentedTCPAndResume() async throws {
         let url = URL.documentsDirectory.appending(path: "FramePortFixtures/DSC_0060_DX_Lossless.NEF")
         let bytes: Data
@@ -357,7 +439,7 @@ final class LoopbackTests: XCTestCase {
             print("TCP transport only, synthetic payload", bytes.count)
         }
         let params = NWParameters.tcp
-        params.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: 15740)
+        params.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
         params.allowLocalEndpointReuse = true
         let listener = try NWListener(using: params)
         closeAfterTest(listener)
@@ -372,7 +454,8 @@ final class LoopbackTests: XCTestCase {
         }
         listener.start(queue: queue)
         await fulfillment(of: [ready], timeout: 5)
-        let camera = CameraSession(host: "127.0.0.1")
+        let port = try XCTUnwrap(listener.port)
+        let camera = CameraSession(command: CameraTCP(host: "127.0.0.1", port: port), event: CameraTCP(host: "127.0.0.1", port: port))
         defer { camera.abort() }
         let events = ProgressLog()
         _ = try await camera.begin(guid: UUID(), objectAdded: { id in await events.append(Int(id)) }, disconnected: {})
@@ -418,7 +501,7 @@ final class LoopbackTests: XCTestCase {
     }
 }
 
-private actor ProgressLog {
+actor ProgressLog {
     private(set) var all: [Int] = []
     func append(_ n: Int) { all.append(n) }
 }

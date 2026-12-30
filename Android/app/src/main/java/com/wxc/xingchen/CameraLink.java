@@ -18,6 +18,17 @@ final class CameraLink {
     private final MainActivity a;
     private final ExecutorService wire=Executors.newSingleThreadExecutor();
     final BluetoothLink ble;
+    private final CardPictures pictures=new CardPictures();
+    private volatile int inspection,tiles;
+    private String routerAddress;
+    private boolean router,smart,tryHotspot;
+    private long startedAt,connectedAt;
+    String timing="";
+    private final CameraHotspot hot;
+    private final CameraHotspot.Vault vault;
+    private CameraHotspot.Profile saved,desired;
+    private boolean remember,awaitingPermission,waitingNetwork,opening;
+    private long waitingUntil;
     private volatile Ptp ptp;
     private volatile int epoch;
     volatile boolean online,connecting,demo,paused,live,working,automatic;
@@ -75,6 +86,14 @@ final class CameraLink {
     }
     CameraLink(MainActivity activity) {
         a=activity;ble=new BluetoothLink(activity);
+        vault=new CameraHotspot.Vault(activity,"camera-network");
+        saved=vault.read();
+        routerAddress=a.preferences.getString("router-ip",null);
+        hot=new CameraHotspot(a,a.main,new CameraHotspot.Events() {
+            @Override public void ready() { tryAgain(); }
+            @Override public void lost() { wirelessLost(); }
+            @Override public void failed(String message) { networkFailed(message); }
+        });
         format=a.preferences.getInt("transfer-format",1);
         try {
             JSONArray list=new JSONArray(a.preferences.getString("queue","[]"));
@@ -98,7 +117,7 @@ final class CameraLink {
             a.preferences.edit().putString("queue",records.toString()).apply();
         } catch(JSONException ex) {a.toast("未能保存选片记录");}
     }
-    boolean recovering() {return recovery!=null;}
+    boolean recovering() {return recovery!=null&&connecting;}
     private void post(int token,Runnable callback) {
         a.main.post(()->{ if(epoch==token&&!a.isDestroyed()) callback.run(); });
     }
@@ -111,10 +130,10 @@ final class CameraLink {
         return "●  未连接";
     }
     String summary() {
-        if(recovery!=null) return error;
-        if(online) return (demo?"本地体验":"Wi-Fi  ·  PTP/IP")+(automatic?"  ·  边拍边传":"");
+        if(connecting||recovery!=null) return error;
+        if(online) return (demo?"本地体验":router?"路由器 STA":"相机 Wi-Fi")+(automatic?"  ·  边拍边传":"");
         if(ble.connected) return ble.name+(ble.battery>=0?"  ·  "+ble.battery+"%":"");
-        return "Wi-Fi   ·   蓝牙";
+        return routerAddress!=null&&saved!=null?"已记住 STA 和相机热点":routerAddress!=null?"已记住路由器连接":saved!=null?"已记住相机 Wi-Fi":"Wi-Fi   ·   蓝牙";
     }
     boolean supports(int op) {return demo || (online&&ptp!=null&&ptp.device!=null&&ptp.device.has(op));}
     boolean canLive() {return supports(0x9201)&&supports(0x9202)&&supports(0x9203);}
@@ -149,17 +168,201 @@ final class CameraLink {
         if(candidate==null) throw new IOException("请先在系统设置里加入相机 Wi-Fi，提示无互联网时选择保持连接");
         return candidate.getSocketFactory();
     }
-    void connect(String address,int target) {
+    boolean canRestore() { return recovery!=null&&!connecting; }
+    String savedName() { return saved==null?null:saved.ssid; }
+    String savedAddress() { return saved==null?"192.168.1.1":saved.address; }
+    boolean waitingForWiFi() { return connecting && waitingNetwork; }
+    String routerAddress() { return routerAddress; }
+    boolean hasQuickConnect() {return saved!=null || routerAddress!=null;}
+    private String bodyMark(Ptp.Device device) {
+        return device.identity().isEmpty()?"":Library.key(device.model+"|"+device.identity());
+    }
+    private boolean sameCamera() {
+        String ap=a.preferences.getString("ap-body","");
+        return !ap.isEmpty()&&ap.equals(a.preferences.getString("sta-body",""));
+    }
+    private boolean localRoute(String endpoint) {
+        try {
+            InetAddress host=privateIp(endpoint);
+            ConnectivityManager cm=(ConnectivityManager)a.getSystemService(Context.CONNECTIVITY_SERVICE);
+            for(Network n:cm.getAllNetworks()) {
+                NetworkCapabilities caps=cm.getNetworkCapabilities(n);
+                if(caps==null||!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)||!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) continue;
+                LinkProperties link=cm.getLinkProperties(n);
+                if(link!=null) for(RouteInfo route:link.getRoutes()) if(!route.isDefaultRoute()&&route.matches(host)) return true;
+            }
+        } catch(Exception ignored) {}
+        return false;
+    }
+    void forgetRouter() {
         if(connecting||online) return;
+        routerAddress=null;router=false;recovery=null;
+        a.preferences.edit().remove("sta-body").remove("router-ip").remove("router-preferred").apply();
+        a.refreshCamera();
+    }
+    void quick(int target) {
+        if(connecting||online) return;
+        if(canRestore()) {retryAfterWake();return;}
+        boolean both=routerAddress!=null&&saved!=null&&sameCamera();
+        if(routerAddress!=null&&(saved==null||(both?localRoute(routerAddress):a.preferences.getBoolean("router-preferred",false)))) {
+            connectCurrent(routerAddress,target,true,true);
+        } else if(saved!=null) join(saved,true,target,true);
+    }
+    void autoConnect() {
+        if(a.preferences.getBoolean("connect-on-open",false)&&hasQuickConnect()&&a.tab==0) quick(0);
+    }
+    boolean canRememberReceiver() {return online&&!demo&&ptp!=null&&ptp.device!=null&&!bodyMark(ptp.device).isEmpty();}
+    boolean rememberReceiver() {
+        return canRememberReceiver()&&bodyMark(ptp.device).equals(a.preferences.getString("auto-camera",""));
+    }
+    void rememberReceiver(boolean enabled) {
+        if(!canRememberReceiver()) return;
+        if(enabled) a.preferences.edit().putString("auto-camera",bodyMark(ptp.device)).apply();
+        else a.preferences.edit().remove("auto-camera").apply();
+    }
+    void forgetNetwork() {
+        if(connecting||online) return;
+        vault.clear();saved=null;desired=null;recovery=null;error="";
+        a.preferences.edit().remove("ap-body").apply();
+        a.refreshCamera();
+    }
+
+    void connect(String address,int target) {connectCurrent(address,target,false,false);}
+    void connectRouter(String address,int target) {connectCurrent(address,target,true,false);}
+    private void connectCurrent(String address,int target,boolean sta,boolean quick) {
+        if(connecting||online) return;
+        router=sta;smart=quick;tryHotspot=sta&&quick&&saved!=null&&sameCamera();
+        hot.release();
+        desired=null;
+        recovery=null;
         destination=target;
         this.address=address.trim();
         retries.clear();
+        beginConnection();
+    }
+
+    void useSaved(int target) {
+        if(saved!=null) join(saved,true,target);
+    }
+
+    void join(CameraHotspot.Profile profile,boolean remember,int target) {join(profile,remember,target,false);}
+    private void join(CameraHotspot.Profile profile,boolean remember,int target,boolean quick) {
+        if(connecting||online) return;
+        router=false;smart=quick;tryHotspot=false;
+        String issue=profile.validation();
+        if(issue!=null) {a.toast(issue);return;}
+        hot.release();
+        recovery=null;
+        desired=profile;
+        this.remember=remember;
+        destination=target;
+        address=profile.address;
+        retries.clear();
+        beginConnection();
+    }
+
+    private void beginConnection() {
+        startedAt=SystemClock.elapsedRealtime();
+        timing="";
+        connecting=true;
+        waitingNetwork=true;
+        waitingUntil=SystemClock.elapsedRealtime()+120_000;
+        keepAwake();
+        if(desired!=null&&!hot.authorized()) {
+            awaitingPermission=true;
+            error="请允许访问附近的 Wi-Fi 设备";
+            a.refreshCamera();
+            a.requestPermissions(CameraHotspot.permissions(),MainActivity.WIFI);
+            return;
+        }
+        tryAgain();
+    }
+
+    void permissionResult() {
+        if(!awaitingPermission||!connecting) return;
+        awaitingPermission=false;
+        if(!hot.authorized()) {
+            networkFailed("没有获得连接附近 Wi-Fi 设备的权限。可以手动加入相机热点，再使用当前 Wi-Fi。");
+            return;
+        }
+        tryAgain();
+    }
+
+    private void networkFailed(String reason) {
+        if(!connecting) return;
+        a.main.removeCallbacks(reconnect);
+        hot.release();
+        connecting=waitingNetwork=awaitingPermission=false;
+        keepAwake();
+        error=reason+(recovery!=null?" 已保留传输进度。":"");
+        if(recovery==null) desired=null;
+        notifyQueue();a.refreshCamera();
+        if(a.editor==null&&!a.busy&&foreground) a.devices.connectionFailure(error);
+        else a.toast(error);
+    }
+
+    void retryAfterWake() {
+        if(online||opening||awaitingPermission||(!waitingForWiFi()&&!canRestore())) return;
+        a.main.removeCallbacks(reconnect);
+        hot.release();
+        retries.clear();
+        beginConnection();
+    }
+
+    private void wirelessLost() {
+        if(desired==null) return;
+        if(online||opening) lost("相机热点已断开，请半按快门唤醒相机。");
+        else if(connecting) networkFailed("相机热点已断开，请唤醒相机后重试。");
+    }
+
+    private void tryAgain() {
+        if(!connecting||!foreground||opening||ptp!=null||awaitingPermission||a.isDestroyed()) return;
+        a.main.removeCallbacks(reconnect);
+        if(SystemClock.elapsedRealtime()>=waitingUntil) {
+            networkFailed("未等到相机热点。请半按快门唤醒机身后重试。");
+            return;
+        }
+        if(recovery!=null&&!hot.enabled()) {
+            if(!waitingNetwork||!error.contains("手机 Wi-Fi")) {
+                waitingNetwork=true;
+                error="正在等待手机 Wi-Fi 恢复";
+                a.refreshCamera();notifyQueue();
+            }
+            a.main.postDelayed(reconnect,1000);
+            return;
+        }
+        if(desired!=null && hot.network()==null) {
+            waitingNetwork=true;
+            error="等待相机热点，请半按快门唤醒";
+            a.refreshCamera();notifyQueue();
+            if(!hot.pending()) hot.join(desired);
+            return;
+        }
+        if(recovery!=null && desired==null) {
+            // 手机可能仍在切换 Wi-Fi。等到局域网可用后再计算 PTP 重试次数。
+            try { wifi(privateIp(address)); }
+            catch(Exception ignored) {
+                if(!waitingNetwork) {
+                    waitingNetwork=true;
+                    error="等待 Wi-Fi，请半按快门唤醒";
+                    a.refreshCamera();notifyQueue();
+                }
+                a.main.postDelayed(reconnect,1000);
+                return;
+            }
+        }
+        if(recovery!=null) retries.addLast(SystemClock.elapsedRealtime());
+        waitingNetwork=false;
         open();
     }
+
     private void open() {
         int token=++epoch;
         connecting=true;
-        if(recovery==null) error="";
+        opening=true;
+        error=recovery==null?"正在确认机身":"正在重连原相机";
+        final Network chosen=hot.network();
+        final boolean scoped=desired!=null;
         a.refreshCamera();
         String id=a.preferences.getString("guid",null);
         if(id==null) {id=UUID.randomUUID().toString();a.preferences.edit().putString("guid",id).apply();}
@@ -168,9 +371,12 @@ final class CameraLink {
         wire.execute(()->{
             try {
                 InetAddress host=privateIp(hostAddress);
-                Ptp p=new Ptp(wifi(host),new InetSocketAddress(host,Ptp.PORT),guid);
-                if(epoch!=token) return;
+                if(scoped&&chosen==null) throw new IOException("请重新加入相机热点");
+                SocketFactory factory=scoped?chosen.getSocketFactory():wifi(host);
+                Ptp p=new Ptp(factory,new InetSocketAddress(host,Ptp.PORT),guid);
+                if(epoch!=token) {p.close();return;}
                 ptp=p;
+                if(epoch!=token) {p.close();return;}
                 Ptp.Device device=p.open(()->post(token,()->lost("相机连接已断开，请检查 Wi-Fi")),
                     handle->post(token,()->event(handle)));
                 if(epoch!=token) {p.close();return;}
@@ -180,11 +386,36 @@ final class CameraLink {
                         lost("这不是刚才的相机，已保留暂停的任务。请检查 Wi-Fi。");
                         return;
                     }
+                    String body=bodyMark(device);
+                    String expected=a.preferences.getString(router?"sta-body":"ap-body","");
+                    if(smart&&recovery==null&&!expected.isEmpty()&&!body.equals(expected)) {
+                        p.close();lost("这台相机已更换，请在连接设置中重新确认机身。");return;
+                    }
+                    if(desired!=null&&remember&&desired!=saved) {
+                        if(vault.save(desired)) saved=desired;
+                        else a.toast("已连接，但无法安全保存热点密码");
+                    }
+                    if(router) {
+                        routerAddress=hostAddress;
+                        a.preferences.edit().putString("router-ip",hostAddress).putString("sta-body",body)
+                            .putBoolean("router-preferred",true).apply();
+                    } else if(desired!=null&&desired==saved&&remember) {
+                        a.preferences.edit().putString("ap-body",body).putBoolean("router-preferred",false).apply();
+                    }
+                    tryHotspot=false;
                     identity=displayName(device.model);
                     a.preferences.edit().putString("camera-ip",hostAddress).apply();
                     connected(false);
                 });
-            } catch(Exception ex) { post(token,()->lost(message(ex))); }
+            } catch(Exception ex) {
+                post(token,()->{
+                    if(tryHotspot&&smart&&router&&recovery==null&&sameCamera()&&saved!=null&&
+                        (ex instanceof SocketTimeoutException||ex instanceof ConnectException||ex instanceof NoRouteToHostException)) {
+                        resetSession(true);join(saved,true,destination,true);return;
+                    }
+                    lost(message(ex));
+                });
+            }
         });
     }
 
@@ -205,9 +436,11 @@ final class CameraLink {
             saved=new Recovery(p.device,automatic&&baseline,!paused,known);
         }
         if(p!=null) p.close();
-        disconnect();
+        boolean wasOnline=online;
+        resetSession(saved==null);
         if(saved!=null) {
             recovery=saved;
+            if(wasOnline) waitingUntil=SystemClock.elapsedRealtime()+120_000;
             scheduleRetry();
         } else {
             error=reason;
@@ -217,27 +450,23 @@ final class CameraLink {
     }
     private void scheduleRetry() {
         a.main.removeCallbacks(reconnect);
+        connecting=true;
         long now=SystemClock.elapsedRealtime();
         while(!retries.isEmpty()&&now-retries.peekFirst()>100_000) retries.removeFirst();
-        long[] delays={600,1600,3500,7000};
+        long[] delays=router?new long[]{600,1600,3500,7000,10000,15000,20000,25000,30000}:new long[]{600,1600,3500,7000};
         if(retries.size()>=delays.length) {
-            recovery=null;connecting=false;error="暂时连不上原相机，已保留进度。请唤醒机身并检查 Wi-Fi。";
-            a.toast(error);
+            networkFailed("暂时连不上原相机，请唤醒机身并检查 Wi-Fi。");
+            return;
         } else {
-            connecting=true;
+            keepAwake();
             error=foreground?"正在重连 "+(retries.size()+1)+"/"+delays.length:"回到前台后自动重连";
             if(foreground) a.main.postDelayed(reconnect,delays[retries.size()]);
         }
         notifyQueue();a.refreshCamera();
     }
-    private void tryAgain() {
-        if(recovery==null||!foreground||ptp!=null||a.isDestroyed()) return;
-        retries.addLast(SystemClock.elapsedRealtime());
-        open();
-    }
     private void nextProbe() {
         a.main.removeCallbacks(heartbeat);
-        if(foreground&&online&&!demo) a.main.postDelayed(heartbeat,12000);
+        if(foreground&&online&&!demo) a.main.postDelayed(heartbeat,5000);
     }
     private void probe() {
         if(!foreground||!online||demo) return;
@@ -256,6 +485,7 @@ final class CameraLink {
 
     void demo(int target) {
         if(connecting||online) return;
+        recovery=null;desired=null;hot.release();
         destination=target;epoch++;identity="Nikon Z50II";
         sampleProps.clear();
         sample(0x5007,280,180,200,280,350,400,560,800,1100,1600);
@@ -285,8 +515,9 @@ final class CameraLink {
     private void connected(boolean local) {
         Recovery plan=recovery;
         recovery=null;
-        demo=local;online=true;connecting=false;error="";
+        demo=local;online=true;connecting=false;opening=false;waitingNetwork=false;error="";
         automatic=plan!=null&&plan.watch;
+        keepAwake();
         if(plan!=null) {known.addAll(plan.previous);baseline=plan.watch;}
         paused=waiting()>0&&(plan==null||!plan.continueQueue);
         if(!paused) {
@@ -294,15 +525,28 @@ final class CameraLink {
             pump();
         }
         if(!demo) {
-            nextProbe();refresh();refreshProps();
+            connectedAt=SystemClock.elapsedRealtime();
+            timing=String.format(Locale.CHINA,"连接 %.1f 秒",Math.max(0,connectedAt-startedAt)/1000.0);
+            nextProbe();refresh();deferSettings(epoch);
             if(automatic) schedule();
+            else if(plan==null&&rememberReceiver()) automatic(true,format);
         }
         if(plan==null) a.show(destination);else a.refreshCamera();
         a.toast(local?"演示模式已开启，不操作真实相机":plan==null?"已连接 "+identity:"已重新连接原相机");
     }
 
-    void disconnect() {
-        ++epoch;++liveToken;
+    private void deferSettings(int token) {
+        if(token!=epoch||!online||demo) return;
+        if(loading&&photos.size()<3&&SystemClock.elapsedRealtime()-connectedAt<2000) {
+            a.main.postDelayed(()->deferSettings(token),70);
+        } else refreshProps();
+    }
+    void disconnect() { resetSession(true); }
+    private void resetSession(boolean releaseNetwork) {
+        ++epoch;++liveToken;++inspection;++tiles;
+        wire.execute(pictures::reset);
+        if(releaseNetwork) { hot.release();desired=null;router=smart=tryHotspot=false; }
+        awaitingPermission=waitingNetwork=opening=false;
         recovery=null;
         a.main.removeCallbacks(reconnect);a.main.removeCallbacks(heartbeat);a.main.removeCallbacks(arrival);
         a.main.removeCallbacks(poll);a.main.removeCallbacks(liveNext);
@@ -340,13 +584,17 @@ final class CameraLink {
     void resume() {
         foreground=true;
         ble.foreground(true);
-        if(recovery!=null&&ptp==null) {scheduleRetry();return;}
+        if(connecting&&ptp==null&&!opening) {
+            keepAwake();
+            if(!hot.pending()&&!awaitingPermission) tryAgain();
+            return;
+        }
         pump();keepAwake();
         if(online&&!demo) probe();
         if(automatic) schedule();
     }
     private void keepAwake() {
-        if(working&&foreground) a.getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        if(foreground&&(working||connecting||(!demo&&(live||automatic)))) a.getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         else a.getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
     }
     void close() {
@@ -407,7 +655,7 @@ final class CameraLink {
             try {
                 List<Ptp.Photo> batch=new ArrayList<>();
                 List<Integer> finished=new ArrayList<>();
-                int stop=Math.min(at+(incoming?1:3),page.size());
+                int stop=Math.min(at+(incoming||at==0?1:3),page.size());
                 for(int i=at;i<stop&&!working&&foreground;i++) {
                     if(token!=epoch) return;
                     int id=page.get(i);
@@ -420,9 +668,9 @@ final class CameraLink {
                                 try {
                                     byte[] preview=p.thumbnail(id);
                                     if(preview.length>0) {
-                                        Bitmap small=Engine.bitmap(null,preview,372);
+                                        Bitmap small=Engine.bitmap(null,preview,600);
                                         ByteArrayOutputStream sink=new ByteArrayOutputStream();
-                                        small.compress(Bitmap.CompressFormat.JPEG,85,sink);
+                                        small.compress(Bitmap.CompressFormat.JPEG,90,sink);
                                         small.recycle();photo.thumb=sink.toByteArray();
                                         if(reusable) previews.put(photo.key,photo.thumb);
                                     }
@@ -447,6 +695,13 @@ final class CameraLink {
                         remaining.removeAll(finished);
                         for(Ptp.Photo photo:batch) if(photos.stream().noneMatch(v->v.id==photo.id)) photos.add(photo);
                     }
+                    if(!incoming&&photos.size()<=batch.size()&&!batch.isEmpty()&&batch.get(0).thumb!=null&&!timing.contains("首图")) {
+                        timing+=String.format(Locale.CHINA,"  ·  首图 %.1f 秒",(SystemClock.elapsedRealtime()-connectedAt)/1000.0);
+                    }
+                    if(!incoming) {
+                        int until=photos.size()-100;
+                        for(int i=Math.max(0,until-batch.size());i<until;i++) photos.get(i).thumb=null;
+                    }
                     if(a.tab==1&&!batch.isEmpty()) a.refreshCamera();
                     int next=incoming?at+1:at+finished.size();
                     fetchPage(page,incoming,next,token);
@@ -456,6 +711,46 @@ final class CameraLink {
             }
         });
     }
+    void cancelInspection() {++inspection;}
+    void cancelTiles() {++tiles;}
+    void inspect(Ptp.Photo photo,boolean fine,Consumer<CardPictures.Detail> receive,Consumer<String> failed) {
+        if(!online) {failed.accept("相机已断开");return;}
+        int token=epoch,request=++inspection;
+        ++tiles;
+        Ptp p=ptp;
+        BooleanSupplier canceled=()->epoch!=token||request!=inspection||!foreground;
+        wire.execute(()->{
+            if(canceled.getAsBoolean()) return;
+            try {
+                CardPictures.Detail detail=pictures.read(a,p,photo,fine,canceled);
+                post(token,()->{
+                    if(request==inspection) receive.accept(detail);
+                    else detail.image.recycle();
+                });
+            } catch(Exception|OutOfMemoryError ex) {
+                post(token,()->{
+                    if(p!=null&&!p.alive()) {lost("相机连接中断，正在恢复");return;}
+                    if(request==inspection) failed.accept(ex instanceof Exception?message((Exception)ex):"可用内存不足，请稍后重试");
+                });
+            }
+        });
+    }
+    void sharpen(Ptp.Photo photo,Consumer<byte[]> receive) {
+        if(working||!foreground||!online||demo||ptp==null) return;
+        int token=epoch,sequence=tiles;
+        Ptp p=ptp;
+        BooleanSupplier canceled=()->epoch!=token||sequence!=tiles||!foreground||working;
+        wire.execute(()->{
+            if(canceled.getAsBoolean()) return;
+            try {
+                byte[] tile=pictures.grid(p,photo,canceled);
+                if(tile!=null) post(token,()->{if(sequence==tiles) receive.accept(tile);});
+            } catch(Exception|OutOfMemoryError ex) {
+                if(!p.alive()) post(token,()->lost("相机连接中断，正在恢复"));
+            }
+        });
+    }
+
     private void event(int handle) {
         if(!automatic||handle==0||handle==-1||known.contains(handle)||events.size()>=100) return;
         events.add(handle);a.main.removeCallbacks(arrival);
@@ -475,6 +770,7 @@ final class CameraLink {
         if(!online) {a.toast("请先连接相机");return;}
         if(desired&&!automatic) baseline=false;
         automatic=desired;
+        keepAwake();
         a.main.removeCallbacks(poll);
         if(!desired) {events.clear();a.main.removeCallbacks(arrival);}
         if(desired) {
@@ -488,7 +784,7 @@ final class CameraLink {
                             known.clear();known.addAll(ids);baseline=true;
                             eventPhotos();
                         });
-                    } catch(Exception ex) {post(token,()->{automatic=false;failure(ex);});}
+                    } catch(Exception ex) {post(token,()->{automatic=false;keepAwake();failure(ex);});}
                 });
             }
             schedule();
@@ -605,6 +901,7 @@ final class CameraLink {
                 }
                 ready=true;
             } else {
+                pictures.reuse(photo,file);
                 long[] timing={-1,0,0};
                 ready=p.download(photo,file,bytes->{
                     job.bytes=bytes;
@@ -732,6 +1029,7 @@ final class CameraLink {
     void beginLive() {
         if(!online||live||!canLive()) return;
         live=true;
+        keepAwake();
         int run=++liveToken;
         a.devices.liveChanged();
         if(demo) { updateDemo();return; }
@@ -741,7 +1039,7 @@ final class CameraLink {
                 p.call(0x9201);
                 post(token,()->{ if(run==liveToken&&live) liveTick(); });
             } catch(Exception e) {
-                post(token,()->{if(run==liveToken) {live=false;failure(e);}});
+                post(token,()->{if(run==liveToken) {live=false;keepAwake();failure(e);}});
             }
         });
     }
@@ -772,6 +1070,7 @@ final class CameraLink {
     void stopLive() {
         if(!live) return;
         live=false;liveToken++;scene=null;busyResponses=0;
+        keepAwake();
         a.main.removeCallbacks(liveNext);
         if(!demo && ptp!=null) {
             Ptp p=ptp;

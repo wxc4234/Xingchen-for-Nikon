@@ -15,7 +15,7 @@ import java.util.concurrent.*;
 import java.util.function.Consumer;
 
 public final class MainActivity extends Activity {
-    static final int IMPORT=11, CUBE=12, BT=13;
+    static final int IMPORT=11, CUBE=12, BT=13, WIFI=14, WIFI_SETTINGS=15;
     final ExecutorService files=Executors.newSingleThreadExecutor();
     final ExecutorService images=Executors.newFixedThreadPool(2);
     final ExecutorService develop=Executors.newSingleThreadExecutor();
@@ -30,6 +30,7 @@ public final class MainActivity extends Activity {
     SharedPreferences preferences;
     Publisher publisher;
     Ui.Sheet currentSheet;
+    AlbumLightbox viewer;
     EditScreen editor;
     Hub hub;
     Devices devices;
@@ -78,6 +79,7 @@ public final class MainActivity extends Activity {
                 if(library.warning!=null) toast(library.warning);
                 if(pending!=null) importUris(Arrays.asList(pending));
                 else if(restoreId!=null && library.get(restoreId)!=null) open(library.get(restoreId));
+                else if(state==null) camera.autoConnect();
             });
         });
     }
@@ -121,6 +123,8 @@ public final class MainActivity extends Activity {
     void show(int target) {
         if(busy || editor!=null || !ready || isDestroyed()) return;
         if(tab==2 && target!=2) { camera.stopLive(); devices.cancelTimer(); }
+        if(tab==1&&target!=1) camera.cancelTiles();
+        if(tab==3&&target!=3) hub.selecting=false;
         tab=target;
         if(tab!=3) hub.selection.clear();
         root.removeAllViews();
@@ -143,6 +147,7 @@ public final class MainActivity extends Activity {
     }
     void refreshCamera() {
         if(editor==null && !busy && ready && !isDestroyed()) {
+            if(tab==1&&camera.online&&devices.refreshAlbum()) return;
             if(tab!=3) show(tab);
             else if(!hub.selecting) hub.redrawGallery();
         }
@@ -183,6 +188,7 @@ public final class MainActivity extends Activity {
     }
     @Override protected void onDestroy() {
         if(editor!=null) editor.stop();
+        if(viewer!=null) viewer.close();
         camera.close();
         cancel=true;
         files.shutdown();images.shutdownNow();previews.shutdownNow();develop.shutdown();
@@ -238,6 +244,7 @@ public final class MainActivity extends Activity {
     }
     @Override protected void onActivityResult(int request,int result,Intent data) {
         super.onActivityResult(request,result,data);
+        if(request==WIFI_SETTINGS) {devices.returnFromWifi();return;}
         if(result!=RESULT_OK||data==null) return;
         if(request==CUBE && data.getData()!=null && editor!=null) {
             Uri uri=data.getData();
@@ -262,6 +269,7 @@ public final class MainActivity extends Activity {
     @Override public void onRequestPermissionsResult(int request,String[] names,int[] results) {
         super.onRequestPermissionsResult(request,names,results);
         if(request==BT) devices.permissionResult();
+        if(request==WIFI) camera.permissionResult();
     }
     void sample(int index) {
         task("准备样片",()->library.sample(index),this::open);

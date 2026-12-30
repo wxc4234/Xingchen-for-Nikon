@@ -23,7 +23,11 @@ private enum Order: String, CaseIterable {
 struct LibraryView: View {
     @EnvironmentObject private var library: Library
     @EnvironmentObject private var routes: Routes
-    @State private var selected = Set<UUID>()
+    @EnvironmentObject private var camera: CameraStore
+    @State private var selected = Set<String>()
+    @State private var preview: AlbumPhoto?
+    @State private var openingImage: UIImage?
+    @State private var pendingEdit: Shot?
     @State private var selecting = false
     @State private var filter = Filter.all
     @State private var order = Order.added
@@ -55,7 +59,7 @@ struct LibraryView: View {
 
     var body: some View {
         let list = filtered
-        let chosen = list.filter { selected.contains($0.id) }
+        let chosen = list.filter { selected.contains($0.id.uuidString) }
         VStack(spacing: 13) {
             heading(list: list)
             if library.shots.isEmpty {
@@ -71,18 +75,29 @@ struct LibraryView: View {
                     }
                     Spacer()
                 } else {
-                    ScrollView {
-                        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 3), count: columns), spacing: 3) {
-                            ForEach(list) { shot in cell(shot) }
-                        }
-                    }.scrollDismissesKeyboard(.immediately)
+                    AlbumGrid(photos: list.map(AlbumPhoto.local), columns: columns, local: true,
+                              imported: [], selecting: selecting, selected: $selected,
+                              active: preview == nil && library.editor == nil && !batch && !batchStamp && !export,
+                              loading: false, canPage: false, camera: camera,
+                              show: { openingImage = $1; preview = $0 }, more: {}, reload: nil)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
                 if selecting {
-                    selectionTools(chosen).disabled(chosen.isEmpty)
+                    if chosen.isEmpty {
+                        Text("横向滑动选片，停在边缘继续滚动").smallCaption().frame(height: 36).padding(.bottom, 9)
+                    } else { selectionTools(chosen) }
                 } else if library.canUndo {
                     Button("撤销上次批量调整") { undoConfirm = true }.font(.subheadline).padding(.bottom, 12)
                 }
             }
+        }
+        .fullScreenCover(item: $preview, onDismiss: {
+            openingImage = nil
+            if !selected.isEmpty { selecting = true }
+            if let pendingEdit { library.editor = pendingEdit; self.pendingEdit = nil }
+        }) { photo in
+            AlbumLightbox(file: photo, image: openingImage, items: list.map(AlbumPhoto.local), selected: $selected,
+                          more: {}) { pendingEdit = $0.shot }
         }
         .sheet(isPresented: $export) { ExportView(shots: chosen) }
         .sheet(isPresented: $batch) {
@@ -117,19 +132,22 @@ struct LibraryView: View {
     private func heading(list: [Shot]) -> some View {
         HStack(spacing: 5) {
             if selecting {
+                Text("已选 \(selected.count) 张").font(.title2.bold()).minimumScaleFactor(0.75).lineLimit(1)
+                Spacer()
                 Button("取消") { selecting = false; selected.removeAll() }
-                Spacer()
-                Text("已选 \(selected.count) 张").font(.headline)
-                Spacer()
+                    .font(.subheadline.weight(.medium)).padding(.horizontal, 16).frame(height: 38)
+                    .background(Color.tile, in: Capsule()).frame(minHeight: 44)
                 Button(selected.count == list.count ? "取消全选" : "全选") {
-                    selected = selected.count == list.count ? [] : Set(list.map(\.id))
-                }
+                    selected = selected.count == list.count ? [] : Set(list.map { $0.id.uuidString })
+                }.font(.subheadline).padding(.horizontal, 8).frame(height: 44)
             } else {
                 Text("图库").font(.title2.bold())
                 Text("\(list.count)").font(.subheadline.monospacedDigit()).foregroundStyle(Color.subtle)
                 Spacer()
                 if !library.shots.isEmpty {
-                    Button("选择") { selecting = true }.font(.subheadline).padding(.horizontal, 6)
+                    Button("选择") { selecting = true }
+                        .font(.subheadline.weight(.medium)).padding(.horizontal, 15).frame(height: 38)
+                        .background(Color.tile, in: Capsule()).frame(minHeight: 44)
                         .disabled(list.isEmpty)
                     RoundButton(symbol: "magnifyingglass", label: "搜索图库") { searching.toggle(); query = "" }
                     Menu {
@@ -167,38 +185,6 @@ struct LibraryView: View {
                 }
             }.padding(.horizontal, 16)
         }
-    }
-
-    private func cell(_ shot: Shot) -> some View {
-        let marked = selected.contains(shot.id)
-        return PhotoTile(shot: shot).aspectRatio(1, contentMode: .fit)
-            .overlay(alignment: .topTrailing) {
-                if selecting {
-                    Image(systemName: marked ? "checkmark.circle.fill" : "circle").font(.title3)
-                        .foregroundStyle(marked ? Color.gold : Color.white)
-                        .background(.black.opacity(0.55), in: Circle()).padding(7)
-                } else if shot.favorite {
-                    Image(systemName: "heart.fill").foregroundStyle(Color.gold).shadow(radius: 3).padding(7)
-                }
-            }
-            .overlay(alignment: .bottomLeading) {
-                HStack(spacing: 3) {
-                    if shot.raw { Text("RAW") }
-                    else if shot.origin == .sample { Text("样片") }
-                    if shot.recipe != Recipe() { Image(systemName: "slider.horizontal.3") }
-                    if shot.stars > 0 { Text("★\(shot.stars)") }
-                }.font(.system(size: 10, weight: .bold)).foregroundStyle(Color.white).shadow(color: .black, radius: 2).padding(6)
-            }
-            .overlay { if marked { Rectangle().strokeBorder(Color.gold, lineWidth: 2.5) } }
-            .contentShape(Rectangle())
-            .onTapGesture {
-                if selecting {
-                    if marked { selected.remove(shot.id) } else { selected.insert(shot.id) }
-                } else { library.editor = shot }
-            }
-            .onLongPressGesture { selecting = true; selected.insert(shot.id) }
-            .accessibilityElement(children: .ignore).accessibilityLabel(shot.name)
-            .accessibilityAddTraits(marked ? [.isButton, .isSelected] : .isButton)
     }
 
     private func selectionTools(_ chosen: [Shot]) -> some View {

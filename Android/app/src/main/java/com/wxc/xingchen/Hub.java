@@ -19,7 +19,7 @@ final class Hub extends Ui {
     private String query="",album="";
     private final String[] tags={"全部","RAW","已调色","收藏","星标","未调色","样片"};
     private List<Shot> shown=new ArrayList<>();
-    private GridView grid;
+    private AlbumGrid grid;
     private LinearLayout galleryBar,footer;
     private View empty;
     private int gridPosition;
@@ -76,7 +76,7 @@ final class Hub extends Ui {
         pad(indicator,12,0);indicator.setBackground(round(0x850b0b0c,24));
         stretch(status);
         put(status,icon("bt","蓝牙连接",link.ble.connected?GOLD:MUTED,false,a.devices::bluetooth),43,42);
-        put(status,icon("wifi","无线网络",link.online?GOLD:MUTED,false,a.devices::connect),43,42);
+        put(status,icon("wifi","无线网络",link.online?GOLD:MUTED,false,a.devices::connectionOptions),43,42);
         LinearLayout lower=layer(hero,row(),M,82,BOTTOM);
         pad(lower,18,0,17,9);
         LinearLayout names=flex(lower,col(),W);
@@ -84,7 +84,7 @@ final class Hub extends Ui {
         model.getPaint().setFakeBoldText(true);
         fill(names,label(link.summary(),12,MUTED,false),20);
         gap(lower,6);
-        put(lower,action(link.online?"photos":"link",link.online?"相机选片":"连接相机",true,()->{
+        put(lower,action(link.online?"photos":"link",link.online?"相机选片":link.connecting?"查看连接":link.hasQuickConnect()?"一键连接":"连接相机",true,()->{
             if(link.online) a.show(1); else a.devices.connect();
         }),121,44);
         gap(body,13);
@@ -144,13 +144,15 @@ final class Hub extends Ui {
         s.toggle("JPEG 写入拍摄参数",a.preferences.getBoolean("exif",true),v->set("exif",v));
         s.info("照片和配方保存在本机。导出 JPEG 时仅写入拍摄参数与时间，不复制 GPS 定位。分享原件可能含位置。");
         s.head("相机与传输");
+        s.toggle("打开应用时自动连接",pref("connect-on-open"),v->set("connect-on-open",v));
+        if(a.camera.canRememberReceiver()) s.toggle("下次连上这台相机自动接收新照片",a.camera.rememberReceiver(),a.camera::rememberReceiver);
         s.option("wifi","Z50II 连接指南","Wi-Fi 直连、蓝牙和相机菜单",a.devices::guide);
         s.option("bolt","边拍边传","按格式筛选新照片",a.devices::autoTransfer);
         s.option("filters","尼康云创","在浏览器里挑选相机配方",this::nikon);
         s.head("应用");
         long sum=0;
         for(Shot p:a.library.all()) sum+=p.file.length();
-        s.info(String.format(Locale.CHINA,"星辰 Android 1.0.0  ·  图库共 %d 张  ·  原片 %.1f MB",a.library.all().size(),sum/1000000.0));
+        s.info(String.format(Locale.CHINA,"星辰 Android 1.1.0  ·  图库共 %d 张  ·  原片 %.1f MB",a.library.all().size(),sum/1000000.0));
         s.option("info","开源许可与说明","LibRaw、字体及演示样片",this::credits);
         s.show();
     }
@@ -193,7 +195,7 @@ final class Hub extends Ui {
         LinearLayout page=col();
         galleryBar=fill(page,col(),W);
         FrameLayout center=put(page,new FrameLayout(a),M,0,1);
-        grid=layer(center,new GridView(a),M,M,CENTER);
+        grid=layer(center,new AlbumGrid(a),M,M,CENTER);
         grid.setNumColumns(a.getResources().getConfiguration().screenWidthDp>600?5:3);
         grid.setHorizontalSpacing(dp(4));grid.setVerticalSpacing(dp(4));
         pad(grid,10,4,10,12);
@@ -207,18 +209,42 @@ final class Hub extends Ui {
         put(blank,link("试试人像样片",()->a.sample(1)),190,48);
         empty=layer(center,blank,M,M,CENTER);
         footer=fill(page,col(),W);
+        grid.bind(selection,i->shown.get(i).id,()->selecting,()->{
+            for(int n=0;n<grid.getChildCount();n++) {
+                int pos=grid.getFirstVisiblePosition()+n;
+                if(pos>=shown.size()) break;
+                FrameLayout cell=(FrameLayout)grid.getChildAt(n);
+                Shot item=shown.get(pos);
+                boolean checked=selection.contains(item.id);
+                if(!Boolean.valueOf(checked).equals(cell.getTag())) {
+                    selectionMark(cell,checked);
+                    cell.setContentDescription(item.name+(checked?" 已选择":""));
+                }
+            }
+            galleryChrome();
+        });
         grid.setOnItemClickListener((p,v,pos,id)->{
             Shot shot=shown.get(pos);
             if(selecting) toggle(shot,(FrameLayout)v,false);
-            else { gridPosition=grid.getFirstVisiblePosition(); a.open(shot); }
+            else inspect(pos);
         });
         grid.setOnItemLongClickListener((p,v,pos,id)->{
-            boolean beginning=!selecting;
-            selecting=true;toggle(shown.get(pos),(FrameLayout)v,beginning);return true;
+            inspect(pos);return true;
         });
         redrawGallery();
         return page;
     }
+    private void inspect(int pos) {
+        gridPosition=grid.getFirstVisiblePosition();
+        new AlbumLightbox(a,shown,null,selection,pos,()->{
+            if(!selection.isEmpty()) selecting=true;
+            if(a.tab==3&&grid!=null) {
+                ((BaseAdapter)grid.getAdapter()).notifyDataSetChanged();
+                galleryChrome();
+            }
+        },null);
+    }
+
     void redrawGallery() {
         if(grid==null||a.tab!=3) return;
         grid.setVisibility(View.VISIBLE);
@@ -283,6 +309,7 @@ final class Hub extends Ui {
         tick.setTranslationX(-dp(6));tick.setTranslationY(dp(6));
         tick.setBackground(outlined(active?GOLD:0x46000000,15,active?GOLD:FG,1.5f));
         holder.setForeground(active?outlined(0x1affcc25,9,GOLD,2):null);
+        holder.setTag(active);
         holder.setSelected(active);
     }
     private void toggle(Shot p,FrameLayout holder,boolean beginning) {
@@ -305,7 +332,7 @@ final class Hub extends Ui {
                 ((BaseAdapter)grid.getAdapter()).notifyDataSetChanged();
                 galleryChrome();
             }),W,41);
-            gap(top,6);put(top,link("完成",this::cancelSelection),W,41);
+            gap(top,6);put(top,link("取消",this::cancelSelection),W,41);
         } else {
             put(top,icon("plus","导入照片",FG,false,this::importMenu),41,41);
             put(top,icon("tune","搜索和排序",FG,false,this::search),41,41);
@@ -338,7 +365,7 @@ final class Hub extends Ui {
             fill(footer,link("撤销上次批量调整",()->confirm("撤销批量调整","恢复上一次批量修改前的照片。之后单独编辑过的照片会保留现有设置。","撤销",()->{
                 try { a.library.undo();redrawGallery(); } catch(IOException e) { a.toast(e.getMessage()); }
             })),46);
-        } else if(!shown.isEmpty()) fill(footer,hint(shown.size()+" 张照片   ·   长按可多选"),32);
+        } else if(!shown.isEmpty()) fill(footer,hint(shown.size()+" 张照片   ·   轻点看大图，点「选择」滑动多选"),32);
     }
 
     private void search() {

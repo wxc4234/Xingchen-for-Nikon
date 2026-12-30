@@ -9,11 +9,14 @@ protocol PTPWire: Sendable {
 
 final class CameraTCP: PTPWire, @unchecked Sendable {
     private let connection: NWConnection
+    // 以下状态只在 NWConnection 的串行队列上读写。取消后 currentPath 可能已经不可用。
+    private var accessDenied = false
     private let queue = DispatchQueue(label: "FramePort.camera.tcp")
 
-    init(host: String) {
+    init(host: String, port: NWEndpoint.Port = 15740) {
         let tcp = NWProtocolTCP.Options()
         tcp.noDelay = true
+        tcp.connectionTimeout = 4
         tcp.enableKeepalive = true
         tcp.keepaliveIdle = 10
         tcp.keepaliveInterval = 4
@@ -21,10 +24,17 @@ final class CameraTCP: PTPWire, @unchecked Sendable {
         let settings = NWParameters(tls: nil, tcp: tcp)
         settings.prohibitedInterfaceTypes = [.cellular]
         if host != "127.0.0.1" { settings.requiredInterfaceType = .wifi }
-        connection = NWConnection(host: NWEndpoint.Host(host), port: 15740, using: settings)
+        connection = NWConnection(host: NWEndpoint.Host(host), port: port, using: settings)
     }
 
-    func start() { connection.start(queue: queue) }
+    func start() {
+        connection.stateUpdateHandler = { [weak self] state in
+            guard let self else { return }
+            if case .ready = state { self.accessDenied = false }
+            else if self.connection.currentPath?.unsatisfiedReason == .localNetworkDenied { self.accessDenied = true }
+        }
+        connection.start(queue: queue)
+    }
     func stop() { connection.cancel() }
 
     // 超时直接取消这条 TCP 流。丢失响应后继续复用流可能把前一个命令的结果交给下一个命令。
@@ -40,7 +50,8 @@ final class CameraTCP: PTPWire, @unchecked Sendable {
         defer { timeout.cancel() }
         try await withCheckedThrowingContinuation { (resume: CheckedContinuation<Void, Error>) in
             connection.send(content: data, completion: .contentProcessed { error in
-                if error != nil { resume.resume(throwing: ContinuousClock.now - start >= .seconds(8) ? CameraFault.timeout : CameraFault.lost) }
+                if error != nil && self.accessDenied { resume.resume(throwing: CameraFault.localPermission) }
+                else if error != nil { resume.resume(throwing: ContinuousClock.now - start >= .seconds(8) ? CameraFault.timeout : CameraFault.lost) }
                 else { resume.resume() }
             })
         }
