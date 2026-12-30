@@ -62,7 +62,7 @@ final class PreviewPipeline {
             if(shot.raw && base==null && !edit.camera) {
                 // 在解码耗时的 NEF 时先显示快速预览，明确标注处理状态。
                 try {
-                    Bitmap poster=Engine.bitmap(shot.thumb,null,480);
+                    Bitmap poster=Library.preview(shot,480);
                     a.main.post(()->{ if(!stopped && latest==r) listener.frame(poster,null,null,"",true); });
                 } catch(Exception ignored) {}
             }
@@ -96,7 +96,7 @@ final class PreviewPipeline {
             listener.frame(frame,comparison,hist,description,r.live);
         });
     }
-    private static int[] histogram(Bitmap image) {
+    static int[] histogram(Bitmap image) {
         Bitmap b=Engine.fit(image,300);
         int n=b.getWidth()*b.getHeight();
         int[] pixels=new int[n],values=new int[129];

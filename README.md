@@ -6,7 +6,7 @@ Wireless photo transfer and NEF editing for the Nikon Z50II on iOS and Android.
 
 星辰是一款面向尼康 Z50II 的原生摄影助手。通过 Wi-Fi 批量传图，或从读卡器导入 RAW 原片，在手机上显影、调色并添加拍摄参数水印。照片和编辑记录保存在本机，无需注册或自建服务。
 
-**[版本说明](https://github.com/wxc4234/Xingchen-for-Nikon/releases/tag/v1.3.0)**　[iOS 1.3.0 安装指南](iOS/README.md#安装更新与续签) · [下载 Android 1.1.0 APK](https://github.com/wxc4234/Xingchen-for-Nikon/releases/download/v1.3.0/Xingchen-1.1.0.apk)
+**[版本说明](https://github.com/wxc4234/Xingchen-for-Nikon/releases/tag/v1.4.0)**　[iOS 1.4.0 安装指南](iOS/README.md#安装更新与续签) · [下载 Android 1.2.0 APK](https://github.com/wxc4234/Xingchen-for-Nikon/releases/download/v1.4.0/Xingchen-1.2.0.apk)
 
 [快速体验](#快速体验) · [iOS 开发说明](iOS/README.md) · [Android 开发说明](Android/README.md) · [许可范围](#许可范围)
 
@@ -24,14 +24,23 @@ Wireless photo transfer and NEF editing for the Nikon Z50II on iOS and Android.
 2. 点「水印 → Nikon 参数水印」，选择「手记」字体和 4∶3 画幅。点「保存与分享」导出一份带虚化背景的成片。
 3. 想试试批量选片和遥控，点「连接相机 → 体验演示相机」。想处理自己的 NEF，点「导入照片」，从文件或读卡器多选原片。
 
+## 试试智能出片
+
+打开「海风」样片，点「智能出片」预览三种推荐。换到「参考图」，选一张喜欢的照片，调节匹配强度和肤色保护。按住预览看变化，满意后点「应用」。取消会保留进入面板前的调整。
+
+想让同一组照片色调一致，可以把效果存为个人滤镜，再从「图库 → 选择 → 调色」批量预览。iOS 与 Android 可交换 JSON 调色配方。配方里不含照片和人脸数据。
+
 ## 拍摄、传输与编辑
 
 | 任务 | 功能 |
 | --- | --- |
 | 从相机选片 | Wi-Fi 直连或同一路由器连接，滚动自动加载、放大检查对焦、跨行滑选、批量传图、边拍边传。支持分段读取的机身可以校验断点后续传。 |
-| 遥控拍摄 | 按机身返回的能力显示取景、对焦、快门、ISO、光圈、白平衡和曝光补偿。 |
+| 遥控拍摄 | 取景直方图、合影倒计时和拍后回看。点按对焦、快门及参数控制取决于机身能力。 |
 | 处理 NEF | 在 RAW 显影和内嵌的机内预览之间切换。iOS 使用 Core Image，Android 使用 LibRaw。支持导出原件与 16 位 TIFF，具体限制见各平台说明。 |
 | 本地修图 | 19 款滤镜、导入三维 `.cube`、可撤销的一键优化、滑动预览、自由裁切和批量调整。 |
+| 局部与专业调色 | 提亮面部、选择人物或天空、用画笔修正选区。可调 HSL、RGB 曲线、色彩分级和透视，也能修复小污点。 |
+| 连拍选片 | 按清晰度、曝光和眼部状态比较相似照片。确认后只更新勾选，也能按好友发来的文件名清单选片。 |
+| 管理原件 | 通过 USB 导入照片和视频，在「空间与备份」查看占用、备份并恢复图库。备份未加密，仅限同平台恢复。 |
 | 输出成片 | 从每张照片读取机型、焦距、光圈、快门和 ISO，搭配 9 款字体和 6 种字色。可导出 JPEG、PNG 或主动分享到其他应用。 |
 
 ### 第一次连接
@@ -46,7 +55,7 @@ Wireless photo transfer and NEF editing for the Nikon Z50II on iOS and Android.
 
 批量传原片时请保持前台。蓝牙用于发现、重连和读取公开的设备信息，不支持通过蓝牙传原片、唤醒热点或完成 SnapBridge 专有配对。
 
-**验证范围**　已使用 [Z50II 公开样本](https://github.com/Himura2la/z50_2-raws) 验证无损压缩、高效率★、高效率 NEF，并通过本地模拟相机测试忙碌重试、传输中断、恢复后原件一致性与换机拦截。
+**验证范围**　已使用 [Z50II 公开样本](https://github.com/Himura2la/z50_2-raws) 验证无损压缩、高效率★、高效率 NEF，并通过本地模拟相机测试忙碌重试、传输中断、恢复后原件一致性与换机拦截。USB 授权、触控对焦和长时间传输还需要在对应机身及固件上验证。
 
 ## 从源码运行
 

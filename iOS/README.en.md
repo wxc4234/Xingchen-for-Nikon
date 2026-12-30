@@ -2,7 +2,7 @@
 
 [简体中文](README.md) · **English** · [Project overview](../README.en.md) · [Android guide](../Android/README.en.md)
 
-Xingchen (星辰) is a SwiftUI app for iOS 17 and later. The Xcode project and scheme are both named `FramePort`. Version 1.3.0 is build 8. The app uses Core Image for RAW development and keeps its photo library on the device.
+Xingchen (星辰) is a SwiftUI app for iOS 17 and later. The Xcode project and scheme are both named `FramePort`. Version 1.4.0 is build 9. The app uses Core Image for RAW development and keeps its photo library on the device.
 
 ## Run in Xcode
 
@@ -40,7 +40,7 @@ The default PTP/IP endpoint is `192.168.1.1:15740`. Xingchen opens separate comm
 
 In both **相机相册** (Camera album) and **图库** (Library), tap a photo to open it, swipe to move between photos and double-tap or pinch to zoom. Tap **选择** (Select), then drag sideways across photos. Keep your finger down and move up or down to cover multiple rows. Hold at an edge to scroll. Drag back to undo part of the selection or start on a selected photo to deselect a range. Press and hold a photo to preview it while selecting.
 
-The camera album loads more photos as you scroll. If the camera supports partial reads and the NEF contains suitable previews, Xingchen reads an embedded JPEG and requests a larger one on zoom. Downloading the original still gives you the NEF. Search and Select All apply to loaded photos. Tap **传入图库** to import the selection. The per-file limit is 160 MiB.
+The camera album loads more photos as you scroll. If the camera supports partial reads and the NEF contains suitable previews, Xingchen reads an embedded JPEG and requests a larger one on zoom. Downloading the original still gives you the NEF. Search and Select All apply to loaded photos. Tap **传入图库** to import the selection. Wi-Fi photo downloads are limited to 160 MiB per photo.
 
 **边拍边传** (Auto transfer) listens for new photos and checks periodically for missed events. It starts with new RAW files only. You can switch to all photos or JPEG/HEIF. In **遥控**, a lock indicates a read-only control. Available settings depend on the camera mode.
 
@@ -53,6 +53,13 @@ The camera album loads more photos as you scroll. If the camera supports partial
 
 Bluetooth is optional. It can discover devices, reconnect to the previous device and read standard information such as battery level when available. After an unexpected disconnect it can retry up to three times in 80 seconds while the app is in the foreground.
 
+## Shooting, USB import and storage
+
+- In **遥控** (Remote), use the live histogram, group timer and post-shot review. Tap-to-focus needs compatible camera controls and coordinates. The yellow box indicates where you tapped. Confirm focus on the camera.
+- Choose **导入照片 → USB 直连相机** for a read-only import from a compatible camera in MTP/PTP mode. Allow access when prompted. You can also use a card reader.
+- MOV, MP4 and M4V originals appear in **图库 → 视频**. Playback depends on the system decoder. For Wi-Fi, files need a known size below 4 GiB and the camera must allow partial reads for files over 160 MiB. Select **视频** explicitly for automatic video transfer.
+- In **图库 → 空间与备份**, create a `.starbackup` archive or merge one into the library. Backups can contain location metadata and face masks. **Store them privately. They are unencrypted and can only be restored on the same platform.**
+
 ## Edit and export
 
 - **RAW 显影** (RAW development) uses `CIRAWFilter`. Adjust white balance, exposure and the controls available for the file. **机内色彩** (Camera colors) uses the embedded preview, whose resolution depends on the file. Switching back restores your RAW settings. When the decoder only supports preview or original storage, only the original file can be exported.
@@ -63,6 +70,12 @@ Bluetooth is optional. It can discover devices, reconnect to the previous device
 - **图库** (Library) supports multiple selection, copying a color recipe, per-photo enhancement and undoing the last batch. Returning to the library retains edits. **保存与分享** (Save & Share) creates an export.
 
 For a finished image with a frame, choose JPEG, HEIC or PNG. For 16-bit TIFF, turn off borders and watermarks and switch any NEF back to RAW development. **原文件** preserves every byte of the original, including any location metadata. You can save to Photos or Files, share through iOS, or explicitly upload to an existing HTTPS WebDAV folder.
+
+## Smart Looks, masks and selection
+
+- In **智能出片**, compare three suggestions or match a reference photo. Save a personal filter to preview or apply it to a batch without replacing existing manual edits. Share smart colors as JSON v1, or include professional color adjustments with v2. A `.cube` export contains the global transform at the current strength.
+- Use **局部** for face, skin, people, sky or background adjustments. Refine the mask with a brush or use a gradient or radial mask. **专业** provides HSL, RGB curves, color grading and dehaze. Find perspective under **裁切**.
+- In **图库 → 智能选片**, compare a burst and review sharpness, clipping and eye-state suggestions. Confirming updates the selection only. A friend can also send you filenames to match using **好友选片**.
 
 ## Tests
 

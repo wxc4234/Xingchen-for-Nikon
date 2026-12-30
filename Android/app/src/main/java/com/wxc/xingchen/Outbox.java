@@ -31,7 +31,7 @@ final class Outbox extends Ui {
             if(opt.type==Publisher.ORIGINAL) {
                 details.setText("原文件逐字节保存至「下载 / 星辰」。不带编辑和水印，可能包含定位信息。");
             } else if(opt.type==Publisher.TIFF) {
-                details.setText("16 位显影底片会保存到「下载 / 星辰」。只应用 RAW 面板参数，保留完整画幅，不叠加滤镜、裁切和水印。");
+                details.setText("16 位显影底片会保存到「下载 / 星辰」。只应用 RAW 面板参数，保留完整画幅。要带上智能出片、滤镜、专业调色、局部调整、裁切和水印，请选 JPEG 或 PNG。");
             } else {
                 details.setText("保存至「相册 / 星辰」，包含调色、裁切与已选水印。原片保留。");
                 fill(options,label("照片长边",14,FG,true),31);
@@ -64,6 +64,7 @@ final class Outbox extends Ui {
         gap(s.body,13);
         s.option("upload","保存并分享","保存后打开系统分享菜单",()->begin(shots,opt,true));
         s.option("folder","上传到 WebDAV","仅发送到你确认的 HTTPS 文件夹",()->webdav(shots,opt));
+        s.option("photos","复制选片清单","仅复制文件名，可在「搜索和排序 → 好友选片」中匹配",()->FriendPicks.copy(a,shots));
         s.show();
     }
 

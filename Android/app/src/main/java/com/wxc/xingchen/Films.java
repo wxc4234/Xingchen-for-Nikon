@@ -21,7 +21,7 @@ final class Films {
         final float[] rgb;
         Lut(int n, float[] values) { size=n; rgb=values; }
     }
-    private final File folder;
+    final File folder;
     private final Map<String,float[]> specs = new LinkedHashMap<>();
     private final Map<String,Integer> amounts = new HashMap<>();
     private final LruCache<String,Lut> cache = new LruCache<String,Lut>(12*1024*1024) {
@@ -44,6 +44,7 @@ final class Films {
         } catch (IOException e) { throw new IllegalStateException(e); }
     }
 
+    boolean builtIn(String key) {return key.isEmpty() || specs.containsKey(key);}
     List<String> custom() {
         List<String> values=new ArrayList<>();
         String[] files=folder.list();
@@ -85,7 +86,7 @@ final class Films {
         } finally { if(tmp.exists()) tmp.delete(); }
     }
 
-    private static Lut read(InputStream input) throws IOException {
+    static Lut read(InputStream input) throws IOException {
         BufferedReader reader=new BufferedReader(new InputStreamReader(input,StandardCharsets.UTF_8));
         float[] values=null;
         int n=0,offset=0;

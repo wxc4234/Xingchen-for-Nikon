@@ -96,6 +96,8 @@ struct EditorView: View {
     private var failed: String? { renderer.failure }
     @State private var alert: String?
     @State private var showExport = false
+    @State private var showSmart = false
+    @State private var precision: StudioTool?
     @State private var pickingLUT = false
     @State private var showInfo = false
     @State private var fullPreview = false
@@ -136,10 +138,21 @@ struct EditorView: View {
                             .contentShape(Rectangle())
                     }.accessibilityIdentifier("tool-\(item.rawValue)")
                 }
+                ForEach([StudioTool.color, .local]) { item in
+                    Button { precision = item } label: {
+                        VStack(spacing: 6) {
+                            Image(systemName: item == .color ? "slider.vertical.3" : "circle.dotted")
+                                .font(.system(size: 18)).frame(height: 22)
+                            Text(item.rawValue).font(.system(size: 12, weight: .medium))
+                        }.frame(maxWidth: .infinity, minHeight: 61)
+                            .foregroundStyle((item == .color ? recipe.grade.pro != nil : recipe.local != nil) ? Color.gold : Color.subtle)
+                            .contentShape(Rectangle())
+                    }.accessibilityIdentifier("tool-\(item.rawValue)")
+                }
             }.padding(.horizontal, 8)
             // 开启优化时会从滤镜切到调节。所有工具共用相同高度，让预览保持同一取景范围。
             controls.frame(height: 168)
-            HStack(spacing: 14) {
+            HStack(spacing: 8) {
                 Button {
                     change {
                         $0.grade.auto.toggle()
@@ -157,14 +170,20 @@ struct EditorView: View {
                                 if switchingAuto { ProgressView().controlSize(.small).accessibilityHidden(true) }
                             }
                     }
-                        .font(.system(size: 15, weight: .medium))
+                        .font(.system(size: 14, weight: .medium))
+                        .lineLimit(1).minimumScaleFactor(0.78)
                         .foregroundStyle(recipe.grade.auto ? Color.gold : .white)
                         .frame(maxWidth: .infinity, minHeight: 45).background(Color.tile, in: Capsule())
                 }.disabled(failed != nil && !recipe.grade.auto)
+                Button { showSmart = true } label: {
+                    Text("智能出片").font(.system(size: 14, weight: .semibold)).lineLimit(1)
+                        .foregroundStyle(recipe.grade.smart == nil ? .white : Color.gold)
+                        .frame(maxWidth: .infinity, minHeight: 45).background(Color.tile, in: Capsule())
+                }.disabled(failed != nil).accessibilityValue(recipe.grade.smart?.name ?? "未应用")
                 Button("保存与分享") {
                     if persist() { showExport = true }
-                }.buttonStyle(GoldButton())
-            }.padding(.horizontal, 17).padding(.top, 10).padding(.bottom, 6)
+                }.buttonStyle(GoldButton(compact: true)).lineLimit(1).minimumScaleFactor(0.8)
+            }.padding(.horizontal, 14).padding(.top, 10).padding(.bottom, 6)
         }
         .modifier(EditorSafeViewport())
         .background(Color.ink.ignoresSafeArea())
@@ -176,6 +195,16 @@ struct EditorView: View {
             renderer.request(request, for: shot)
         }
         .onDisappear { renderer.stop() }
+        .fullScreenCover(item: $precision) { mode in
+            PrecisionView(shot: workingCopy, mode: mode) { updated in
+                change { $0 = updated }
+            }
+        }
+        .fullScreenCover(isPresented: $showSmart) {
+            SmartStudio(shot: workingCopy) { look in
+                change { $0.grade.smart = look }
+            }
+        }
         .sheet(isPresented: $showExport) {
             ExportView(shots: [workingCopy])
         }
@@ -401,13 +430,14 @@ struct EditorView: View {
                 }.padding(.horizontal, 15)
             }.frame(height: 37)
             valueSlider("校正", path: \.crop.straight, range: -20...20)
-            HStack(spacing: 15) {
+            HStack(spacing: 8) {
                 Button { change { $0.crop.rotateClockwise() } } label: {
                     Image(systemName: "rotate.right").frame(width: 34, height: 40)
                 }.accessibilityLabel("旋转")
                 Button { change { $0.crop.flip() } } label: {
                     Image(systemName: "arrow.left.and.right.righttriangle.left.righttriangle.right").frame(width: 34, height: 40)
                 }.accessibilityLabel("镜像")
+                Button("透视") { precision = .perspective }
                 Spacer(minLength: 0)
                 Button("重置") { change { $0.crop = Framing() } }
                     .disabled(recipe.crop == Framing()).accessibilityLabel("重置裁切")
@@ -452,7 +482,7 @@ struct EditorView: View {
         change {
             switch tool {
             case .film: $0.grade.film = .neutral; $0.grade.strength = 1; $0.grade.cubeID = nil
-            case .adjust: $0.grade = Grade(film: $0.grade.film, strength: $0.grade.strength, cubeID: $0.grade.cubeID)
+            case .adjust: $0.grade = Grade(film: $0.grade.film, strength: $0.grade.strength, cubeID: $0.grade.cubeID, smart: $0.grade.smart, pro: $0.grade.pro)
             case .raw: $0.raw = RAWOptions()
             case .crop: $0.crop = Framing()
             case .border: $0.border = .off; $0.cameraMark = nil

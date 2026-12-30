@@ -209,8 +209,10 @@ struct ZoomView: View {
                             Text("\(Int(detailed.size.width)) × \(Int(detailed.size.height))").font(.caption.monospacedDigit())
                         }
                         Spacer()
-                        Text("按住看原图").font(.subheadline).padding(12).background(.ultraThinMaterial, in: Capsule())
-                            .gesture(DragGesture(minimumDistance: 0).onChanged { _ in comparing = true }.onEnded { _ in comparing = false })
+                        if original != nil {
+                            Text("按住看原图").font(.subheadline).padding(12).background(.ultraThinMaterial, in: Capsule())
+                                .gesture(DragGesture(minimumDistance: 0).onChanged { _ in comparing = true }.onEnded { _ in comparing = false })
+                        }
                     }.padding()
                     Spacer()
                 }

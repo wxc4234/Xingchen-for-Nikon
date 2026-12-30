@@ -20,6 +20,7 @@ final class EditScreen extends Ui implements PreviewPipeline.Listener,PhotoStage
     private final PreviewPipeline pipe;
     private final ArrayDeque<Edit> undo=new ArrayDeque<>(),redo=new ArrayDeque<>();
     private Edit e,start,boxStart;
+    private PrecisionStudio precision;
     private PhotoStage stage;
     private Bitmap image,original;
     private int[] hist;
@@ -83,9 +84,14 @@ final class EditScreen extends Ui implements PreviewPipeline.Listener,PhotoStage
         bars();
         controls();
         if(failure!=null) failed(failure,waitRaw);
+        if(precision!=null) precision.mount();
     }
     void start() { render(false); }
-    void stop() { closed=true;a.main.removeCallbacks(progress);pipe.stop(); }
+    void stop() {
+        closed=true;a.main.removeCallbacks(progress);pipe.stop();
+        if (a.smartStudio != null) a.smartStudio.close();
+        if (precision != null) precision.close();
+    }
     void back() {
         if(full) zoom();
         else if(tab==CROP) switchTab(TUNE);
@@ -93,11 +99,11 @@ final class EditScreen extends Ui implements PreviewPipeline.Listener,PhotoStage
     }
     void checkpoint() {
         if(closed||!shot.file.exists()) return;
-        if(!shot.edit.json().toString().equals(e.json().toString())) persist();
+        if(!shot.edit.previewKey().equals(e.previewKey())) persist();
     }
     boolean persist() {
         try {
-            if(!shot.edit.json().toString().equals(e.json().toString())) a.library.edit(shot,e);
+            if(!shot.edit.previewKey().equals(e.previewKey())) a.library.edit(shot,e);
             return true;
         } catch(IOException err) { a.toast(err.getMessage());return false; }
     }
@@ -180,14 +186,30 @@ final class EditScreen extends Ui implements PreviewPipeline.Listener,PhotoStage
             int k=i;
             flex(tabs,tool(ICONS[i],LABELS[i],i==tab,()->switchTab(k)),M);
         }
+        flex(tabs,tool("hist","专业",e.pro!=null,()->openPrecision(PrecisionStudio.PRO)),M);
+        flex(tabs,tool("focus","局部",e.local!=null,()->openPrecision(PrecisionStudio.LOCAL)),M);
         LinearLayout optimize=flex(bottom,action("auto",e.auto?"已优化":"一键优化",false,()->{
             boolean enable=!e.auto;
             if(enable) {tab=TUNE;autoControl=true;}
             change(v->{v.auto=enable;if(enable && v.autoMix==0) v.autoMix=85;});
         }),M);
         if(e.auto) ((TextView)optimize.getChildAt(2)).setTextColor(GOLD);
-        gap(bottom,13);
-        flex(bottom,button("保存与分享",true,()->{ if(persist()) a.hub.export(Collections.singletonList(shot),false); }),M);
+        pad(optimize, 1, 0);
+        ((TextView)optimize.getChildAt(2)).setTextSize(14);
+        gap(bottom, 7);
+        TextView smart = flex(bottom, button("智能出片", false, () -> {
+            if (a.smartStudio == null) {
+                a.smartStudio = new SmartStudio(a, shot, e, look -> change(v -> v.smart = look), this::controls);
+                a.smartStudio.show();
+            }
+        }), M);
+        pad(smart, 2, 0);
+        smart.setTextSize(14);
+        smart.setTextColor(e.smart == null ? FG : GOLD);
+        gap(bottom, 7);
+        TextView save = flex(bottom,button("保存与分享",true,()->{ if(persist()) a.hub.export(Collections.singletonList(shot),false); }),M);
+        pad(save, 2, 0);
+        save.setTextSize(14);
     }
 
     private void controls() {
@@ -202,6 +224,16 @@ final class EditScreen extends Ui implements PreviewPipeline.Listener,PhotoStage
             case MARK: watermark();break;
         }
     }
+    private void openPrecision(int mode) {
+        if(precision!=null) return;
+        precision = new PrecisionStudio(a,shot,e,mode,next->{
+            Edit prior = e;
+            e = next;
+            push(prior);
+            reload();
+        },()->precision=null);
+        precision.show();
+    }
     private void switchTab(int k) {
         if(tab==k) return;
         boolean layout=tab==CROP || k==CROP;
@@ -211,7 +243,7 @@ final class EditScreen extends Ui implements PreviewPipeline.Listener,PhotoStage
         if(layout) render(false);
     }
     private void push(Edit prior) {
-        if(prior==null || prior.json().toString().equals(e.json().toString())) return;
+        if(prior==null || prior.previewKey().equals(e.previewKey())) return;
         undo.addLast(prior);if(undo.size()>80) undo.removeFirst();redo.clear();
     }
     private void change(Consumer<Edit> mutation) {
@@ -317,11 +349,25 @@ final class EditScreen extends Ui implements PreviewPipeline.Listener,PhotoStage
             names.addAll(a.engine.films.custom());
             put(row,icon("plus","导入 .cube",GOLD,true,()->a.picker(true,true)),42,42);
             gap(row,8);
+            for (SmartLook look : a.smartShelf.all()) {
+                Edit settings = e.copy();
+                settings.smart = look;
+                boolean active = look.samePalette(e.smart) && e.smart.name.equals(look.name);
+                View sample = mini(look.name, settings, active, () -> {
+                    change(v -> v.smart = look);
+                    a.toast("已套用，可在「智能出片」调整强度");
+                });
+                put(row, sample, 70, 87);
+                if (active) reveal(sample);
+                gap(row, 9);
+            }
             for(String key:a.preferences.getAll().keySet()) {
                 if(!key.startsWith("look-")) continue;
                 try {
                     Edit look=Edit.read(new JSONObject(a.preferences.getString(key,"{}")));
-                    View sample=mini(key.substring(5),look,false,()->change(v->v.paste(look,true,false)));
+                    Edit applied=e.copy();
+                    applied.paste(look,true,false);
+                    View sample=mini(key.substring(5),applied,false,()->change(v->v.paste(look,true,false)));
                     put(row,sample,70,87);gap(row,9);
                     sample.setOnLongClickListener(v->{
                         confirm("移除预设","已应用此预设的照片不会改变。","移除",()->{
@@ -332,7 +378,7 @@ final class EditScreen extends Ui implements PreviewPipeline.Listener,PhotoStage
             }
         }
         for(String name:names) {
-            Edit v=new Edit();v.film=name;v.mix=a.engine.films.amount(name);
+            Edit v=e.copy();v.film=name;v.mix=name.equals(e.film)?e.mix:a.engine.films.amount(name);
             boolean selected=name.equals(e.film);
             View t=put(row,mini(name.isEmpty()?"无滤镜":name,v,selected,()->change(edit->{
                 edit.film=name;edit.mix=a.engine.films.amount(name);
@@ -343,7 +389,7 @@ final class EditScreen extends Ui implements PreviewPipeline.Listener,PhotoStage
                 else { pinned.add(name);a.toast(name+" 已收藏到常用"); }
                 a.preferences.edit().putStringSet("pins",pinned).apply(); controls();return true;
             });
-            if(selected) reveal(t);
+            if(selected && (group != 6 || e.smart == null)) reveal(t);
             gap(row,9);
         }
         knob("强度",0,100,e.mix,a.engine.films.amount(e.film),v->e.mix=v,v->v+"%");
@@ -360,10 +406,7 @@ final class EditScreen extends Ui implements PreviewPipeline.Listener,PhotoStage
         if(selected) v.setForeground(outlined(0,11,GOLD,2.4f));
         fill(holder,centered(label,12,selected?GOLD:FG,true),25);
         touch(holder,click);
-        a.art(v,"mini"+shot.id+spec.json(),()->{
-            Bitmap photo=Engine.bitmap(shot.thumb,null,201);
-            return a.engine.compose(photo,shot,spec,spec.auto?Tone.measure(photo):null,spec,false,true);
-        });
+        a.proof(v,shot,spec,201);
         return holder;
     }
     void useLut(String name) {
@@ -400,7 +443,9 @@ final class EditScreen extends Ui implements PreviewPipeline.Listener,PhotoStage
         })),46,44);
         put(row,icon("flip","水平翻转",GOLD,false,()->change(v->{
             RectF r=v.crop;v.crop=new RectF(1-r.right,r.top,1-r.left,r.bottom);v.mirror=!v.mirror;v.straight=-v.straight;
-        })),46,44);stretch(row);
+        })),46,44);
+        put(row,link("透视",()->openPrecision(PrecisionStudio.PERSPECTIVE)),W,41);
+        stretch(row);
         put(row,link("重置",()->change(Edit::resetCrop)),W,41);
         gap(row,11); put(row,button("完成裁切",true,()->switchTab(TUNE)),105,39);
         fill(tools,hint("拖动边角调整大小，拖动框内移动选区"),31);
@@ -408,7 +453,7 @@ final class EditScreen extends Ui implements PreviewPipeline.Listener,PhotoStage
     private void border() {
         LinearLayout row=scrollRow(tools,94,14);
         for(int i=0;i<Edit.BORDERS.length;i++) {
-            int b=i; Edit v=new Edit();v.border=i;
+            int b=i; Edit v=e.copy();v.border=i;
             View preview=put(row,mini(Edit.BORDERS[i],v,e.border==i,()->change(edit->edit.border=b)),77,89);
             gap(row,9);if(e.border==b)reveal(preview);
         }

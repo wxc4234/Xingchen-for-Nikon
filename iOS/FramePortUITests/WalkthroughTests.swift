@@ -109,6 +109,470 @@ final class WalkthroughTests: XCTestCase {
         verifyWatermarkScreen("Edge")
     }
 
+    func testPrecisionEditing() {
+        app.launch()
+        tap("编辑样片逆光")
+        tap("一键优化")
+        tap("tool-局部")
+        tap("面部补光")
+        XCTAssertTrue(app.buttons["隐藏选区"].waitForExistence(timeout:15))
+        snapshot("LocalFace")
+        tap("隐藏选区")
+        app.sliders["EV"].adjust(toNormalizedSliderPosition:0.65)
+        snapshot("FaceLight")
+        tap("＋ 选区")
+        tap("圆形")
+        let radius = app.sliders["半径"]
+        XCTAssertTrue(radius.waitForExistence(timeout:5))
+        radius.adjust(toNormalizedSliderPosition:0.35)
+        snapshot("LocalRadial")
+        tap("precision-apply")
+        tap("撤销")
+        tap("重做")
+        tap("tool-专业")
+        app.sliders["饱和度"].adjust(toNormalizedSliderPosition:0.68)
+        snapshot("Professional")
+        tap("RGB 曲线")
+        let curve = app.descendants(matching:.any)["曲线控制点"].firstMatch
+        XCTAssertTrue(curve.waitForExistence(timeout:4))
+        curve.coordinate(withNormalizedOffset:CGVector(dx:0.5,dy:0.5)).press(forDuration:0.2,
+            thenDragTo:curve.coordinate(withNormalizedOffset:CGVector(dx:0.5,dy:0.33)))
+        snapshot("Curves")
+        tap("色彩分级")
+        app.sliders["色相"].adjust(toNormalizedSliderPosition:0.18)
+        app.sliders["饱和度"].adjust(toNormalizedSliderPosition:0.38)
+        snapshot("Grading")
+        tap("取消")
+        XCTAssertTrue(app.buttons["已优化"].waitForExistence(timeout:6))
+        tap("tool-裁切")
+        tap("透视")
+        app.sliders["垂直"].adjust(toNormalizedSliderPosition:0.71)
+        snapshot("Perspective")
+        tap("precision-apply")
+        tap("完成裁切")
+        snapshot("EditAfterLocal")
+    }
+
+    func testSeparatePortraitRegions() {
+        app.launch()
+        tap("编辑样片逆光")
+        tap("tool-局部")
+        for (key,name) in [("面部补光","FaceSelection"),("皮肤","SkinSelection"),
+                           ("人物","PersonSelection"),("背景","BackgroundSelection")] {
+            tap(key)
+            XCTAssertTrue(app.buttons["隐藏选区"].waitForExistence(timeout:15))
+            XCTAssertTrue(app.buttons["1 "+key].waitForExistence(timeout:5))
+            if key == "皮肤" { tap("纹理") }
+            snapshot(name)
+            if key == "面部补光" {
+                tap("隐藏选区")
+                snapshot("FaceDefault")
+            }
+            tap("移除选区")
+        }
+        tap("取消")
+        XCTAssertTrue(app.buttons["智能出片"].waitForExistence(timeout:4))
+        XCTAssertFalse(app.buttons["撤销"].isEnabled)
+    }
+
+    func testBackViewAndGradient() {
+        app.launch()
+        tap("编辑样片海风")
+        tap("tool-局部")
+        tap("人物")
+        XCTAssertTrue(app.buttons["1 人物"].waitForExistence(timeout:15))
+        snapshot("BackView")
+        tap("移除选区")
+        tap("渐变")
+        XCTAssertTrue(app.buttons["1 渐变"].waitForExistence(timeout:4))
+        let image = app.descendants(matching:.any)["precision-photo"].firstMatch
+        XCTAssertTrue(image.waitForExistence(timeout:5))
+        image.coordinate(withNormalizedOffset:CGVector(dx:0.53,dy:0.11)).press(forDuration:0.15,
+            thenDragTo:image.coordinate(withNormalizedOffset:CGVector(dx:0.46,dy:0.52)))
+        snapshot("LinearGradient")
+        tap("precision-apply")
+        tap("撤销")
+        XCTAssertFalse(app.buttons["撤销"].isEnabled)
+    }
+
+    func testLocalSelectionAndResampling() {
+        app.launch()
+        tap("编辑样片海风")
+        tap("tool-局部")
+        tap("天空")
+        XCTAssertTrue(app.buttons["隐藏选区"].waitForExistence(timeout:15))
+        let image = app.descendants(matching:.any)["precision-photo"].firstMatch
+        XCTAssertTrue(image.waitForExistence(timeout:6))
+        func point(_ x: CGFloat,_ y: CGFloat) -> XCUICoordinate {
+            image.coordinate(withNormalizedOffset:CGVector(dx:x,dy:y))
+        }
+        snapshot("SkySelection")
+        tap("＋ 选区")
+        tap("画笔")
+        point(0.18,0.58).press(forDuration:0.1,thenDragTo:point(0.72,0.62))
+        tap("橡皮")
+        point(0.4,0.58).press(forDuration:0.1,thenDragTo:point(0.5,0.62))
+        snapshot("EraseBrush")
+        tap("撤一笔")
+        tap("＋ 选区")
+        tap("污点修复")
+        point(0.35,0.24).press(forDuration:0.1,thenDragTo:point(0.60,0.22))
+        let count = app.staticTexts["已修复 1 / 100"]
+        XCTAssertTrue(count.waitForExistence(timeout:4))
+        point(0.60,0.22).press(forDuration:0.15,thenDragTo:point(0.48,0.36))
+        XCTAssertTrue(count.exists)
+        snapshot("MoveSpot")
+        tap("撤销修复")
+        XCTAssertTrue(app.staticTexts["已修复 0 / 100"].exists)
+        tap("取消")
+        XCTAssertTrue(app.buttons["智能出片"].waitForExistence(timeout:4))
+        XCTAssertFalse(app.buttons["撤销"].isEnabled)
+    }
+
+    func testPersonalProReuse() {
+        app.launch()
+        tap("编辑样片逆光")
+        tap("tool-专业")
+        let saturation = app.sliders["饱和度"]
+        XCTAssertTrue(saturation.waitForExistence(timeout:4))
+        saturation.adjust(toNormalizedSliderPosition:0.76)
+        tap("precision-apply")
+        tap("智能出片")
+        tap("存为个人滤镜")
+        XCTAssertTrue(app.buttons["仅专业调色"].waitForExistence(timeout:5))
+        snapshot("SaveProfessional")
+        tap("仅专业调色")
+        tap("保存")
+        XCTAssertTrue(app.buttons["专业调色"].waitForExistence(timeout:6))
+        snapshot("ProFilterSaved")
+        tap("取消")
+        XCTAssertEqual(app.buttons["智能出片"].value as? String,"未应用")
+        tap("完成编辑")
+        tap("导入照片")
+        tap("体验 4 张内置样片")
+        let grid = app.collectionViews["library-grid"]
+        XCTAssertTrue(grid.cells.element(boundBy: 3).waitForExistence(timeout: 12))
+        grid.cells.element(boundBy: 0).tap()
+        tap("编辑照片")
+        tap("智能出片")
+        tap("我的滤镜")
+        tap("专业调色")
+        tap("应用")
+        XCTAssertEqual(app.buttons["智能出片"].value as? String,"专业调色")
+        snapshot("ProFilterReuse")
+        tap("撤销")
+        XCTAssertEqual(app.buttons["智能出片"].value as? String,"未应用")
+    }
+
+    func testCancelSystemReferencePreservesDraft() {
+        app.launch()
+        tap("编辑样片逆光")
+        tap("智能出片")
+        tap("参考图")
+        tap("图库与样片")
+        tap("参考样片金山")
+        let sync = app.switches["同步明暗"]
+        XCTAssertTrue(sync.waitForExistence(timeout: 8))
+        sync.coordinate(withNormalizedOffset: CGVector(dx: 0.86, dy: 0.5)).tap()
+        XCTAssertEqual(sync.value as? String, "1")
+        tap("smart-photo-picker")
+        // 取消系统选择器，只校验已有的内置参考图，不选取用户的私人照片。
+        let cancel = app.buttons["取消"].firstMatch
+        XCTAssertTrue(cancel.waitForExistence(timeout: 10), String(app.debugDescription.suffix(1500)))
+        cancel.tap()
+        XCTAssertTrue(sync.waitForExistence(timeout: 8))
+        XCTAssertEqual(sync.value as? String, "1")
+        let apply = app.buttons["应用"].firstMatch
+        let ready = expectation(for: NSPredicate(format: "enabled == true"), evaluatedWith: apply)
+        wait(for: [ready], timeout: 8)
+        XCTAssertTrue(app.buttons["存为个人滤镜"].firstMatch.isEnabled)
+        XCTAssertTrue(app.buttons["导出配方"].firstMatch.isEnabled)
+        snapshot("SmartAfterPickerCancel")
+        apply.tap()
+        let smart = app.buttons["智能出片"]
+        XCTAssertTrue(smart.waitForExistence(timeout: 6))
+        XCTAssertEqual(smart.value as? String, "参考图调色")
+        tap("撤销")
+        XCTAssertEqual(smart.value as? String, "未应用")
+    }
+
+    func testSmartStudioDraftAndReuse() {
+        app.launch()
+        tap("编辑样片逆光")
+        tap("奶油")
+        tap("一键优化")
+        tap("智能出片")
+        tap("更多风格")
+        tap("冷调")
+        snapshot("SmartPicks")
+        let preview = app.images["智能出片预览"]
+        XCTAssertTrue(preview.waitForExistence(timeout: 6))
+        preview.press(forDuration: 3)
+        XCTAssertTrue(preview.waitForExistence(timeout: 3))
+        snapshot("SmartAfterCompare")
+        tap("取消")
+        XCTAssertTrue(app.buttons["已优化"].waitForExistence(timeout: 5))
+        tap("tool-滤镜")
+        XCTAssertTrue(app.buttons["奶油"].isSelected)
+        tap("智能出片")
+        tap("参考图")
+        tap("图库与样片")
+        tap("参考样片金山")
+        let sync = app.switches["同步明暗"]
+        XCTAssertTrue(sync.waitForExistence(timeout: 8))
+        XCTAssertEqual(sync.value as? String, "0")
+        sync.coordinate(withNormalizedOffset: CGVector(dx: 0.86, dy: 0.5)).tap()
+        XCTAssertEqual(sync.value as? String, "1")
+        snapshot("SmartReference")
+        tap("存为个人滤镜")
+        tap("保存")
+        XCTAssertTrue(app.buttons["参考图调色"].waitForExistence(timeout: 6))
+        snapshot("SmartSaved")
+        tap("应用")
+        let smart = app.buttons["智能出片"]
+        XCTAssertTrue(smart.waitForExistence(timeout: 6))
+        XCTAssertEqual(smart.value as? String, "参考图调色")
+        tap("撤销")
+        XCTAssertEqual(smart.value as? String, "未应用")
+        XCTAssertTrue(app.buttons["已优化"].exists)
+        tap("重做")
+        XCTAssertEqual(smart.value as? String, "参考图调色")
+        tap("完成编辑")
+        XCTAssertTrue(app.buttons["导入照片"].waitForExistence(timeout: 5))
+        app.terminate()
+        app.launch()
+        tap("导入照片")
+        tap("体验 4 张内置样片")
+        let grid = app.collectionViews["library-grid"]
+        XCTAssertTrue(grid.cells.element(boundBy: 3).waitForExistence(timeout: 12))
+        grid.cells.element(boundBy: 0).tap()
+        tap("编辑照片")
+        tap("智能出片")
+        tap("我的滤镜")
+        tap("参考图调色")
+        tap("应用")
+        XCTAssertTrue(smart.waitForExistence(timeout: 6))
+        XCTAssertEqual(smart.value as? String, "参考图调色")
+        snapshot("SmartReuse")
+        tap("撤销")
+        tap("tool-滤镜")
+        if !app.buttons["films-我的"].isHittable { app.buttons["films-日常"].swipeLeft() }
+        tap("films-我的")
+        tap("个人滤镜参考图调色")
+        XCTAssertEqual(smart.value as? String, "参考图调色")
+        XCTAssertTrue(app.buttons["个人滤镜参考图调色"].isSelected)
+        snapshot("SmartQuickReuse")
+    }
+
+    func testStorageAndBackup() throws {
+        app.launch()
+        tap("导入照片")
+        tap("体验 4 张内置样片")
+        let grid = app.collectionViews["library-grid"]
+        XCTAssertTrue(grid.cells.element(boundBy:3).waitForExistence(timeout:12))
+        snapshot("GalleryWithStorage")
+        tap("空间与备份")
+        XCTAssertTrue(app.buttons["释放预览缓存"].waitForExistence(timeout:8))
+        snapshot("Storage")
+        tap("释放预览缓存")
+        tap("好")
+        tap("创建图库备份")
+        let save = app.buttons.matching(NSPredicate(format:"label == '存储' OR label == '保存' OR identifier == 'Save'")).firstMatch
+        if !save.waitForExistence(timeout:10) {
+            snapshot("ArchiveDestination")
+            XCTFail("未打开文件导出框 "+String(app.debugDescription.suffix(3000)))
+            return
+        }
+        snapshot("ArchiveDestination")
+        // 默认只验证选择器和取消。完整写入限定在明确指定的本地测试模拟器。
+        if ProcessInfo.processInfo.environment["XINGCHEN_SAVE_TEST_ARCHIVE"] == "1" {
+            XCTAssertTrue(app.staticTexts["我的iPhone"].exists)
+            let field = app.descendants(matching:.any)["DOCPicker.filenameTextField"].firstMatch
+            let name = field.exists ? (field.value as? String ?? "星辰-iOS-") : "星辰-iOS-"
+            save.tap()
+            XCTAssertTrue(app.staticTexts["图库备份已导出"].waitForExistence(timeout:8))
+            snapshot("BackupSuccess")
+            tap("从备份恢复")
+            XCTAssertTrue(app.buttons["选择备份文件"].waitForExistence(timeout:5))
+            snapshot("ConfirmRestore")
+            tap("选择备份文件")
+            var file = app.descendants(matching:.any).matching(NSPredicate(format:"label BEGINSWITH %@",name)).firstMatch
+            if !file.waitForExistence(timeout:6) {
+                snapshot("RestoreBrowser")
+                if app.buttons["浏览"].exists { app.buttons["浏览"].tap() }
+                if app.staticTexts["我的iPhone"].exists { app.staticTexts["我的iPhone"].firstMatch.tap() }
+                file = app.descendants(matching:.any).matching(NSPredicate(format:"label BEGINSWITH %@",name)).firstMatch
+            }
+            XCTAssertTrue(file.waitForExistence(timeout:5))
+            snapshot("RestoreFile")
+            file.tap()
+            if app.buttons["打开"].waitForExistence(timeout:2) { app.buttons["打开"].tap() }
+            let result = app.staticTexts.matching(NSPredicate(format:"label CONTAINS '跳过已有项目 4 个'")).firstMatch
+            if !result.waitForExistence(timeout:8) { snapshot("RestoreFailed");XCTFail("未恢复");return }
+            snapshot("Restored")
+            tap("好")
+        } else {
+            // 系统文件选择器在不同 iOS 版本使用不同的工具栏，通过下滑整张卡片取消。
+            let origin = app.coordinate(withNormalizedOffset:.zero)
+            let start = origin.withOffset(CGVector(dx:app.frame.midX,dy:save.frame.midY-16))
+            start.press(forDuration:0.15,thenDragTo:origin.withOffset(CGVector(dx:app.frame.midX,dy:app.frame.height*0.9)))
+            guard app.buttons["DOCPicker.actionButton"].waitForNonExistence(timeout:6) else {
+                snapshot("PickerCancelState")
+                XCTFail("保存窗口未取消")
+                return
+            }
+            tap("从备份恢复")
+            XCTAssertTrue(app.buttons["选择备份文件"].waitForExistence(timeout:5))
+            snapshot("ConfirmRestore")
+            if app.buttons["取消"].exists { tap("取消") }
+            else {
+                let outside = app.otherElements["PopoverDismissRegion"]
+                XCTAssertTrue(outside.exists)
+                outside.coordinate(withNormalizedOffset:CGVector(dx:0.25,dy:0.2)).tap()
+            }
+        }
+        tap("完成")
+        XCTAssertTrue(grid.cells.element(boundBy:3).waitForExistence(timeout:8))
+    }
+
+    func testUSBEntry() throws {
+        app.launch()
+        tap("导入照片")
+        tap("USB 直连相机")
+        let system = XCUIApplication(bundleIdentifier:"com.apple.springboard")
+        if system.alerts.firstMatch.waitForExistence(timeout:3) {
+            let deny = system.alerts.firstMatch.buttons["不允许"]
+            if deny.exists { deny.tap() }
+        }
+        XCTAssertTrue(app.buttons["重新检测"].waitForExistence(timeout:6))
+        snapshot("USBCamera")
+        tap("完成")
+        XCTAssertTrue(app.buttons["图库"].exists)
+    }
+
+    func testVideoPickerWhenProvided() throws {
+        app.launch()
+        tap("导入照片")
+        tap("从系统照片选择")
+        let movie = app.images.matching(NSPredicate(format:"label BEGINSWITH '视频, 四秒钟'")).firstMatch
+        // 冷启动的系统照片服务会先显示“正在加载”。等到它完成后再判断测试素材是否缺失。
+        guard movie.waitForExistence(timeout:30) else {
+            snapshot("PhotoPicker")
+            if app.staticTexts["正在加载…"].exists || app.activityIndicators.firstMatch.exists {
+                XCTFail("系统照片选择器未能加载")
+                return
+            }
+            throw XCTSkip("请先在独立模拟器导入 3.5 秒测试视频")
+        }
+        snapshot("VideoPicker")
+        movie.tap()
+        if app.buttons["添加"].waitForExistence(timeout:2) { tap("添加") }
+        else if app.buttons["完成"].exists { tap("完成") }
+        else { XCTFail("未找到系统照片选择确认按钮");return }
+        let video = app.buttons["视频 1"]
+        guard video.waitForExistence(timeout:10) else {
+            snapshot("MovieImportState")
+            XCTFail("视频没有完成导入")
+            return
+        }
+        video.tap()
+        let clip = app.buttons.matching(NSPredicate(format:"label CONTAINS '0:03'")).firstMatch
+        XCTAssertTrue(clip.waitForExistence(timeout:6))
+        snapshot("VideoShelf")
+        clip.tap()
+        XCTAssertTrue(app.buttons["存入系统照片"].waitForExistence(timeout:6))
+        snapshot("VideoPlayer")
+    }
+
+    func testFriendPicksAfterTransfer() {
+        app.launch()
+        demo()
+        tap("tab-相机相册")
+        XCTAssertTrue(app.cells["DEMO_0001.JPG"].waitForExistence(timeout: 8))
+        tap("选择")
+        tap("全选已加载")
+        tap("download-selected")
+        XCTAssertTrue(app.staticTexts["已完成 3 / 3"].waitForExistence(timeout: 12))
+        tap("去图库修图")
+        tap("筛选与排序")
+        tap("好友选片")
+        tap("取消")
+        XCTAssertTrue(app.buttons["选择"].waitForExistence(timeout: 5))
+        tap("筛选与排序")
+        tap("好友选片")
+        let field = app.textViews["选片清单"]
+        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        field.tap()
+        field.typeText("demo_0001.jpg\nDEMO_0002.JPG\nunknown.jpg\ndemo_0001.jpg")
+        tap("预览匹配结果")
+        XCTAssertTrue(app.staticTexts["unknown.jpg"].waitForExistence(timeout: 5))
+        snapshot("FriendMatch")
+        tap("确认选中 2 张")
+        XCTAssertTrue(app.staticTexts["已选 2 张"].waitForExistence(timeout: 5))
+        tap("导出")
+        tap("复制选片清单")
+        XCTAssertTrue(app.staticTexts["已复制 2 个文件名"].waitForExistence(timeout: 5))
+        snapshot("FriendCopy")
+        tap("关闭")
+        tap("调色")
+        tap("逐张自动优化")
+        tap("应用到 2 张")
+        tap("撤销上次批量调整")
+        tap("撤销批量调整")
+        XCTAssertTrue(app.buttons["选择"].waitForExistence(timeout: 5))
+    }
+
+    func testSmartReview() {
+        app.launch()
+        tap("导入照片")
+        tap("体验 4 张内置样片")
+        let grid = app.collectionViews["library-grid"]
+        XCTAssertTrue(grid.cells.element(boundBy:3).waitForExistence(timeout:12))
+        tap("智能选片")
+        XCTAssertTrue(app.buttons["作为一组比较"].waitForExistence(timeout:30))
+        snapshot("ReviewAuto")
+        tap("作为一组比较")
+        tap("只选推荐")
+        let picked = app.buttons.matching(NSPredicate(format:"label BEGINSWITH '取消勾选'")).firstMatch
+        XCTAssertTrue(picked.waitForExistence(timeout:5))
+        XCTAssertTrue(app.staticTexts["推荐"].waitForExistence(timeout:5))
+        snapshot("ReviewPick")
+        tap("review-pick")
+        XCTAssertTrue(app.staticTexts["已选 1 张"].waitForExistence(timeout:5))
+        tap("取消")
+        XCTAssertTrue(grid.cells.element(boundBy:3).exists)
+    }
+
+    func testSmartBatchSelection() {
+        app.launch()
+        tap("编辑样片金山")
+        tap("智能出片")
+        tap("切换场景")
+        tap("雪景")
+        tap("蓝调")
+        tap("存为个人滤镜")
+        tap("保存")
+        tap("取消")
+        tap("完成编辑")
+        tap("导入照片")
+        tap("体验 4 张内置样片")
+        let grid = app.collectionViews["library-grid"]
+        XCTAssertTrue(grid.cells.element(boundBy: 3).waitForExistence(timeout: 12))
+        tap("选择")
+        for i in 0...2 { grid.cells.element(boundBy: i).tap() }
+        tap("调色")
+        tap("个人滤镜 · 批量预览")
+        XCTAssertTrue(app.buttons["应用到 3 张"].waitForExistence(timeout: 8))
+        tap("夜行.jpg")
+        XCTAssertTrue(app.buttons["应用到 2 张"].waitForExistence(timeout: 6))
+        XCTAssertEqual(app.buttons["夜行.jpg"].firstMatch.value as? String, "已排除")
+        snapshot("SmartBatch")
+        tap("应用到 2 张")
+        tap("撤销上次批量调整")
+        tap("撤销批量调整")
+        XCTAssertTrue(app.buttons["选择"].waitForExistence(timeout: 5))
+    }
+
     func testOptimizationKeepsPortraitStill() {
         app.launch()
         tap("编辑样片逆光")
@@ -308,6 +772,24 @@ final class WalkthroughTests: XCTestCase {
         XCTAssertTrue(app.cells["DEMO_0060.NEF"].waitForExistence(timeout: 8))
     }
 
+    func testKeepSelectionAcrossCardFilters() {
+        app.launch()
+        demo()
+        tap("tab-相机相册")
+        let first = app.cells["DEMO_0001.JPG"]
+        XCTAssertTrue(first.waitForExistence(timeout: 8))
+        tap("选择")
+        first.tap()
+        XCTAssertTrue(app.staticTexts["已选 1 张"].waitForExistence(timeout: 3))
+        app.segmentedControls.buttons["视频"].tap()
+        XCTAssertTrue(app.staticTexts["已选的 1 项在其他筛选中，将一并传入"].waitForExistence(timeout: 5))
+        snapshot("KeptAcrossFilter")
+        app.segmentedControls.buttons["JPEG / HEIF"].tap()
+        XCTAssertTrue(first.isSelected)
+        tap("download-selected")
+        XCTAssertTrue(app.staticTexts["已完成 1 / 1"].waitForExistence(timeout: 12))
+    }
+
     func testCameraSweep() {
         app.launchEnvironment["FRAMEPORT_TEST_MANY"] = "1"
         app.launch()
@@ -479,6 +961,33 @@ final class WalkthroughTests: XCTestCase {
         tap("好")
     }
 
+    func testRemoteAssist() {
+        app.launch()
+        demo()
+        tap("tab-遥控")
+        tap("实时直方图")
+        tap("开启取景")
+        let feed = app.descendants(matching:.any)["live-feed"].firstMatch
+        XCTAssertTrue(feed.waitForExistence(timeout:10))
+        feed.coordinate(withNormalizedOffset:CGVector(dx:0.38,dy:0.57)).tap()
+        snapshot("TouchFocus")
+        let group = app.buttons["合影 · 10 秒后拍 3 张"]
+        if !group.isHittable { app.swipeUp() }
+        tap("合影 · 10 秒后拍 3 张")
+        tap("拍摄")
+        snapshot("GroupCountdown")
+        tap("停止拍摄")
+        tap("退出合影")
+        tap("拍摄")
+        let button = app.buttons["回看新照片"]
+        XCTAssertTrue(button.waitForExistence(timeout:12))
+        if !button.isHittable { app.swipeDown() }
+        button.tap()
+        XCTAssertTrue(app.staticTexts["DEMO_0004.JPG"].waitForExistence(timeout:7))
+        snapshot("Postview")
+        tap("完成")
+    }
+
     func testRemote() {
         app.launch()
         demo()
@@ -501,7 +1010,8 @@ final class WalkthroughTests: XCTestCase {
             throw XCTSkip("模拟器中未放入可显影的无损 NEF，请复核文件测试结果。")
         }
         let slider = app.sliders["RAW 曝光"]
-        XCTAssertTrue(slider.waitForExistence(timeout: 4))
+        snapshot("RawInitial")
+        XCTAssertTrue(slider.waitForExistence(timeout: 4), app.debugDescription)
         tap("机内色彩")
         XCTAssertTrue(app.descendants(matching: .any)["前往尼康云创挑选机身配方 ↗"].firstMatch.waitForExistence(timeout: 4))
         snapshot("EmbeddedNEF")

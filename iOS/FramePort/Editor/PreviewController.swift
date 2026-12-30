@@ -10,7 +10,8 @@ struct PreviewRequest: Equatable {
         var render = recipe
         if cropping {
             // 选框只是交互层。移动框时复用整张已调色的图，离开裁切工具再输出成片。
-            render.crop = Framing(turns: recipe.crop.turns, mirror: recipe.crop.mirror, straight: recipe.crop.straight)
+            render.crop = Framing(turns: recipe.crop.turns, mirror: recipe.crop.mirror,
+                                  straight: recipe.crop.straight, keystone: recipe.crop.keystone)
             render.cameraMark = nil
             render.border = .off
             render.showDate = false

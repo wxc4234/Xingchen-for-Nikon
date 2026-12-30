@@ -2,10 +2,19 @@ import Foundation
 import CryptoKit
 
 enum TransferFormat: String, CaseIterable {
-    case raw = "仅 RAW", all = "全部", rendered = "JPEG / HEIF"
+    case raw = "仅 RAW", all = "全部", rendered = "JPEG / HEIF", movies = "视频"
+    var autoTitle: String { self == .all ? "全部照片" : rawValue }
+
+    // 浏览时“全部”可列出视频。自动接收沿用既有照片范围，视频须主动选择。
+    func receives(_ file: CameraFile, demo: Bool) -> Bool {
+        if file.movie || self == .movies { return file.movie && self == .movies }
+        return demo || includes(file)
+    }
+
     func includes(_ file: CameraFile) -> Bool {
         switch self {
         case .all: true
+        case .movies: file.movie
         case .raw: file.raw
         case .rendered: ["JPEG", "JPG", "HEIF", "HEIC", "HIF"].contains(file.ext)
         }
@@ -95,7 +104,9 @@ extension CameraSession {
     func download(_ entry: CameraFile, activity: @escaping @Sendable (Int) async -> Void = { _ in },
                   progress: @escaping @Sendable (Int) async -> Void) async throws -> URL {
         let total = Int(entry.size)
-        guard total > 0, total <= Self.maxPhoto else { throw CameraFault.oversized }
+        if entry.movie {
+            guard total>0, entry.size != .max else { throw Note("相机未提供准确的视频长度，请使用 USB 或读卡器。") }
+        } else if total<=0 || total>Self.maxPhoto { throw CameraFault.oversized }
         // 换卡、重连后句柄可复用，先核对机身、存储卡、句柄、文件名、长度和拍摄时间。
         guard try await file(entry.id)?.key == entry.key else { throw Note("相机文件已变化，请重新选片。") }
         let url = entry.partial
@@ -118,6 +129,7 @@ extension CameraSession {
         let checkpoint = url.appendingPathExtension("offset")
         var offset = entry.confirmedBytes
         func whole() async throws -> URL {
+            guard total<=Self.maxPhoto else { throw Note("机身不支持大文件分段，请使用 USB 或读卡器。") }
             try Data("0".utf8).write(to: checkpoint, options: .atomic)
             try file.truncate(atOffset: 0)
             try file.seek(toOffset: 0)

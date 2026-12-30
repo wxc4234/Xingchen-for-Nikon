@@ -7,6 +7,7 @@ import java.util.Arrays;
 final class Tone {
     final float[] add = new float[17];
     String summary;
+    float face, eyeFraction, faceX, faceY;
     private static float limit(float v,float lo,float hi) { return Math.max(lo,Math.min(hi,v)); }
 
     static Tone measure(Bitmap photo) {
@@ -36,7 +37,8 @@ final class Tone {
         int n=w*h;
         float dark=deep/(float)n,hot=clipped/(float)n;
         float low=pct(hist,n,.08f),mid=pct(hist,n,.50f),high=pct(hist,n,.92f),white=pct(hist,n,.985f);
-        float face=faceLevel(small,pixels,w,h);
+        float face=faceLevel(small,pixels,w,h,result);
+        result.face=face;
         if(small!=photo) small.recycle();
         // 识别主体明暗与整体反差，先保护场景基调，再做幅度有限的校正。
         boolean portrait=face>0, backlit=portrait && face<.49f && high>face+.28f;
@@ -82,7 +84,7 @@ final class Tone {
     }
 
     // 只取人脸范围的亮度中值。检测失败或该设备缺少检测器时按场景统计处理。
-    private static float faceLevel(Bitmap small,int[] y,int w,int h) {
+    private static float faceLevel(Bitmap small,int[] y,int w,int h,Tone result) {
         if(w<48 || h<48) return -1;
         Bitmap rgb=null;
         try {
@@ -102,7 +104,12 @@ final class Tone {
                     for(int x=Math.max(0,(int)(p.x-.78f*d));x<Math.min(w,p.x+.78f*d);x++) {
                         hist[y[row*w+x]]++; n++;
                     }
-                if(n>12) { best=d; light=pct(hist,n,.56f); }
+                if(n>12) {
+                    best=d; light=pct(hist,n,.56f);
+                    result.eyeFraction=d/w;
+                    result.faceX=p.x/w;
+                    result.faceY=p.y/h;
+                }
             }
             return light;
         } catch (RuntimeException | LinkageError ignored) { return -1; }

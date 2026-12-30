@@ -1,7 +1,7 @@
 import SwiftUI
 
 private enum Filter: String, CaseIterable {
-    case all = "全部", raw = "RAW", favorite = "收藏", rated = "已评级", edited = "已调色", camera = "相机", phone = "本机", sample = "样片"
+    case all = "全部", raw = "RAW", edited = "已调色", favorite = "收藏", rated = "已评级", camera = "相机", phone = "本机", sample = "样片"
     func matches(_ shot: Shot) -> Bool {
         switch self {
         case .all: true
@@ -42,6 +42,8 @@ struct LibraryView: View {
     @State private var datePicker = false
     @State private var minimumRating = 0
     @State private var undoConfirm = false
+    @State private var reviewing = false
+    @State private var friendPicks = false
 
     private var filtered: [Shot] {
         let entries = library.shots.filter { shot in
@@ -67,7 +69,7 @@ struct LibraryView: View {
                 EmptyPanel(symbol: "photo.stack", title: "从一张照片开始", message: "导入手机照片、读卡器里的 NEF，或先用内置样片试试修图。", actionTitle: "导入照片") { routes.showSources = true }
                 Spacer()
             } else {
-                if !selecting { filters }
+                if !selecting { filters(canReview: !list.isEmpty) }
                 if list.isEmpty {
                     Spacer()
                     EmptyPanel(symbol: "magnifyingglass", title: "没有匹配的照片", message: "试试其他文件名、日期或评级。", actionTitle: "清空筛选") {
@@ -77,7 +79,7 @@ struct LibraryView: View {
                 } else {
                     AlbumGrid(photos: list.map(AlbumPhoto.local), columns: columns, local: true,
                               imported: [], selecting: selecting, selected: $selected,
-                              active: preview == nil && library.editor == nil && !batch && !batchStamp && !export,
+                              active: preview == nil && library.editor == nil && !batch && !batchStamp && !export && !friendPicks,
                               loading: false, canPage: false, camera: camera,
                               show: { openingImage = $1; preview = $0 }, more: {}, reload: nil)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -98,6 +100,18 @@ struct LibraryView: View {
         }) { photo in
             AlbumLightbox(file: photo, image: openingImage, items: list.map(AlbumPhoto.local), selected: $selected,
                           more: {}) { pendingEdit = $0.shot }
+        }
+        .fullScreenCover(isPresented: $reviewing) {
+            BurstView(shots: selecting ? chosen : list) { result in
+                selected = result
+                selecting = true
+            }
+        }
+        .sheet(isPresented: $friendPicks) {
+            FriendPicksView(shots: list) { ids in
+                selected = ids
+                selecting = true
+            }
         }
         .sheet(isPresented: $export) { ExportView(shots: chosen) }
         .sheet(isPresented: $batch) {
@@ -134,6 +148,9 @@ struct LibraryView: View {
             if selecting {
                 Text("已选 \(selected.count) 张").font(.title2.bold()).minimumScaleFactor(0.75).lineLimit(1)
                 Spacer()
+                Button("智能选片") { reviewing = true }
+                    .font(.subheadline.weight(.medium)).foregroundStyle(Color.gold)
+                    .disabled(selected.isEmpty)
                 Button("取消") { selecting = false; selected.removeAll() }
                     .font(.subheadline.weight(.medium)).padding(.horizontal, 16).frame(height: 38)
                     .background(Color.tile, in: Capsule()).frame(minHeight: 44)
@@ -144,6 +161,9 @@ struct LibraryView: View {
                 Text("图库").font(.title2.bold())
                 Text("\(list.count)").font(.subheadline.monospacedDigit()).foregroundStyle(Color.subtle)
                 Spacer()
+                if library.shots.isEmpty && !library.movies.isEmpty {
+                    Button("视频 \(library.movies.count)") { routes.panel = .videos }.foregroundStyle(Color.gold)
+                }
                 if !library.shots.isEmpty {
                     Button("选择") { selecting = true }
                         .font(.subheadline.weight(.medium)).padding(.horizontal, 15).frame(height: 38)
@@ -151,6 +171,8 @@ struct LibraryView: View {
                         .disabled(list.isEmpty)
                     RoundButton(symbol: "magnifyingglass", label: "搜索图库") { searching.toggle(); query = "" }
                     Menu {
+                        Button("好友选片", systemImage: "person.2") { friendPicks = true }
+                            .disabled(list.isEmpty)
                         Picker("排列", selection: $order) { ForEach(Order.allCases, id: \.self) { Text($0.rawValue) } }
                         Picker("每行", selection: $columns) { ForEach([2, 3, 4, 5], id: \.self) { Text("\($0) 列") } }
                         Picker("评级", selection: $minimumRating) {
@@ -159,13 +181,15 @@ struct LibraryView: View {
                         }
                         Button("按日期筛选", systemImage: "calendar") { datePicker = true }
                     } label: { Image(systemName: "slider.horizontal.3").foregroundStyle(.white).frame(width: 39, height: 39).background(Color.tile, in: Circle()) }
+                    .accessibilityLabel("筛选与排序")
                 }
+                RoundButton(symbol:"externaldrive", label:"空间与备份") { routes.panel = .storage }
                 RoundButton(symbol: "plus", label: "导入照片", accent: true) { routes.showSources = true }
             }
         }.frame(height: 44).padding(.horizontal, 18).padding(.top, 12)
     }
 
-    @ViewBuilder private var filters: some View {
+    @ViewBuilder private func filters(canReview: Bool) -> some View {
         if searching {
             HStack {
                 TextField("文件名、相机、镜头或拍摄参数", text: $query).autocorrectionDisabled()
@@ -180,8 +204,18 @@ struct LibraryView: View {
                 if minimumRating > 0 {
                     Button { minimumRating = 0 } label: { Tag(text: "≥ \(minimumRating) 星 ×", active: true) }
                 }
+                Button { reviewing = true } label: {
+                    Label("智能选片",systemImage:"sparkles").font(.system(size:13,weight:.medium))
+                        .padding(.horizontal,12).frame(height:35).foregroundStyle(Color.gold)
+                        .background(Color.tile,in:Capsule())
+                }.disabled(!canReview)
+                if !library.movies.isEmpty {
+                    Button { routes.panel = .videos } label: {
+                        Tag(text:"视频 \(library.movies.count)", inset: 10)
+                    }
+                }
                 ForEach(Filter.allCases, id: \.self) { f in
-                    Button { filter = f } label: { Tag(text: f.rawValue, active: filter == f) }
+                    Button { filter = f } label: { Tag(text: f.rawValue, active: filter == f, inset: 10) }
                 }
             }.padding(.horizontal, 16)
         }
@@ -218,6 +252,7 @@ struct BatchView: View {
     @AppStorage("pinnedFilms") private var pinned = ""
     @State private var full = false
     @State private var useCopy = false
+    @State private var smartBatch = false
     @State private var error: String?
 
     var body: some View {
@@ -234,6 +269,11 @@ struct BatchView: View {
                             }
                             Button { grade = Grade(auto: true); useCopy = false; full = false } label: {
                                 Label("逐张自动优化", systemImage: grade == Grade(auto: true) && !useCopy ? "checkmark.circle.fill" : "wand.and.stars")
+                            }
+                            if !library.smartLooks.isEmpty || shots.contains(where: { $0.recipe.grade.smart != nil }) {
+                                Button { smartBatch = true } label: {
+                                    Label("个人滤镜 · 批量预览", systemImage: "rectangle.stack")
+                                }
                             }
                             FilmCategories(selected: $group).padding(.horizontal, -15)
                             LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 4), spacing: 16) {
@@ -264,6 +304,13 @@ struct BatchView: View {
                 }.buttonStyle(GoldButton()).disabled(grade == nil).padding(.horizontal)
             }.padding(.bottom)
                 .navigationTitle("批量调色").navigationBarTitleDisplayMode(.inline)
+                .sheet(isPresented: $smartBatch) {
+                    SmartBatchView(shots: shots) {
+                        smartBatch = false
+                        done()
+                        dismiss()
+                    }
+                }
                 .toolbar { Button("取消") { dismiss() } }
                 .alert("保存失败", isPresented: .showing($error)) { Button("好") {} } message: { Text(error ?? "") }
         }

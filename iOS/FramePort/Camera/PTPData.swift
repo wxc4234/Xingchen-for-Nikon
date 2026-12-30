@@ -129,6 +129,8 @@ struct CameraFile: Identifiable, Equatable, Codable {
     var thumb: Data?
     var ext: String { (name as NSString).pathExtension.uppercased() }
     var raw: Bool { ["NEF", "NRW", "DNG"].contains(ext) }
+    var movie: Bool { Movie.accepts(name) }
+    var waitingForSize: Bool { size == 0 || size == .max }
     var date: Date? {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
@@ -136,7 +138,7 @@ struct CameraFile: Identifiable, Equatable, Codable {
         return formatter.date(from: String(dateString.prefix(15)))
     }
 
-    init?(id: UInt32, data: Data, device: String) throws {
+    init?(id: UInt32, data: Data, device: String, includePending: Bool = false) throws {
         var r = Reader(data)
         storage = try r.number(UInt32.self)
         let format = try r.number(UInt16.self)
@@ -146,8 +148,8 @@ struct CameraFile: Identifiable, Equatable, Codable {
         name = (try r.string() as NSString).lastPathComponent
         dateString = r.left > 0 ? try r.string() : ""
         self.id = id
-        guard format != 0x3001, size > 0,
-              ["JPG", "JPEG", "HEIC", "HEIF", "HIF", "NEF", "NRW", "DNG", "TIFF", "TIF", "PNG"].contains((name as NSString).pathExtension.uppercased()) else { return nil }
+        guard format != 0x3001, size > 0 || includePending,
+              Movie.accepts(name) || ["JPG", "JPEG", "HEIC", "HEIF", "HIF", "NEF", "NRW", "DNG", "TIFF", "TIF", "PNG"].contains((name as NSString).pathExtension.uppercased()) else { return nil }
         key = "\(device)|\(storage)|\(id)|\(dateString)|\(size)|\(name)"
     }
 }

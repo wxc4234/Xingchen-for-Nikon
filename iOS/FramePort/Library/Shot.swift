@@ -110,6 +110,12 @@ struct PickedFile: Transferable {
             try FileManager.default.copyItem(at: received.file, to: url)
             return PickedFile(url: url)
         }
+        FileRepresentation(importedContentType: .movie) { received in
+            let name = received.file.lastPathComponent
+            let url = try Paths.temporary(Movie.accepts(name) ? name : "Video.mov")
+            try FileManager.default.copyItem(at:received.file,to:url)
+            return PickedFile(url:url)
+        }
     }
 }
 

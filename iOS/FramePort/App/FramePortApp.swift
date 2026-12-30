@@ -43,7 +43,7 @@ enum Screen: String, CaseIterable {
 }
 
 enum Panel: String, Identifiable {
-    case connect, help, auto, bluetooth
+    case connect, help, auto, bluetooth, videos, usb, storage
     var id: String { rawValue }
 }
 
@@ -111,6 +111,7 @@ struct RootView: View {
         .confirmationDialog("从哪里导入？", isPresented: $sourceOptions, titleVisibility: .visible) {
             Button("从系统照片选择") { routes.picker = true }
             Button("从文件或读卡器导入") { routes.files = true }
+            Button("USB 直连相机") { routes.tab = .library; routes.panel = .usb }
             Button("从相机选择") { routes.tab = .card; if !camera.online { routes.quickConnect(camera) } }
             Button("体验 \(Demo.allCases.count) 张内置样片") {
                 Task { @MainActor in
@@ -121,14 +122,14 @@ struct RootView: View {
             Button("取消", role: .cancel) {}
         }
         .photosPicker(isPresented: $routes.picker, selection: $picked, maxSelectionCount: 100,
-                      selectionBehavior: .ordered, matching: .images, preferredItemEncoding: .current)
+                      selectionBehavior: .ordered, matching: .any(of:[.images,.videos]), preferredItemEncoding: .current)
         .onChange(of: picked) { _, files in
             guard !files.isEmpty else { return }
             routes.tab = .library
             library.load(items: files)
             picked = []
         }
-        .fileImporter(isPresented: $routes.files, allowedContentTypes: [.image, .rawImage], allowsMultipleSelection: true) { result in
+        .fileImporter(isPresented: $routes.files, allowedContentTypes: [.image, .rawImage, .movie], allowsMultipleSelection: true) { result in
             do {
                 let files = try result.get()
                 routes.tab = .library
@@ -141,6 +142,9 @@ struct RootView: View {
                 case .connect, .bluetooth: ConnectView(useBluetooth: panel == .bluetooth)
                 case .help: GuideView()
                 case .auto: AutoView()
+                case .videos: MovieLibrary()
+                case .usb: USBImportView()
+                case .storage: StorageView()
                 }
             }.presentationDragIndicator(.visible)
         }

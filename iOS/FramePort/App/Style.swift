@@ -70,9 +70,10 @@ struct SectionTitle<Trailing: View>: View {
 struct Tag: View {
     let text: String
     var active = false
+    var inset: CGFloat = 15
     var body: some View {
         Text(text).font(.system(size: 13, weight: .medium)).lineLimit(1)
-            .padding(.horizontal, 15).frame(height: 35)
+            .padding(.horizontal, inset).frame(height: 35)
             .foregroundStyle(active ? .black : .white)
             .background(active ? Color.gold : Color.tile, in: Capsule())
     }
@@ -135,8 +136,13 @@ struct PhotoTile: View {
             }.frame(width: bounds.size.width, height: bounds.size.height).clipped()
         }
         .task(id: shot) {
-            do { image = try await RenderEngine.shared.render(shot, shot.recipe, limit: 356) }
-            catch { if !Task.isCancelled { failed = true } }
+            failed = false
+            do {
+                let next = try await RenderEngine.shared.render(shot, shot.recipe, limit: 356)
+                if !Task.isCancelled { image = next }
+            } catch {
+                if !Task.isCancelled { image = nil; failed = true }
+            }
         }
     }
 }

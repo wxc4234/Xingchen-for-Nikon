@@ -13,7 +13,17 @@ import static android.view.Gravity.*;
 final class Devices extends Ui {
     private final CameraLink camera;
     private int next=0,showFormat=0,timer;
-    private boolean gridOn;
+    private boolean gridOn, histogramOn, groupShot, reviewOn;
+    private int[] histogram;
+    private long sampledAt;
+    private int remaining;
+    private volatile int series;
+    private PointF focus;
+    private ImageView lastShot;
+    private Ptp.Photo postPhoto;
+    private Bitmap postImage;
+    private View shutterFace;
+    private final Runnable clearPoint=()->{focus=null;if (this.guideLines!=null) this.guideLines.invalidate();};
     private final Set<String> picked=new LinkedHashSet<>();
     private List<Ptp.Photo> visible=new ArrayList<>();
     private AlbumGrid grid;
@@ -35,6 +45,7 @@ final class Devices extends Ui {
     Devices(MainActivity activity) { super(activity);camera=a.camera; }
     void reset() {
         grid=null;scene=null;guideLines=null;showFormat=0;picked.clear();selecting=false;cancelTimer();
+        lastShot=null;postImage=null;postPhoto=null;focus=null;histogram=null;groupShot=false;
         if(a.viewer!=null&&a.viewer.camera()) a.viewer.close();
     }
     void connect() { connectTo(a.tab==3?0:a.tab); }
@@ -256,17 +267,17 @@ final class Devices extends Ui {
 
     void autoTransfer() {
         Sheet s=new Sheet("边拍边传");
-        s.info("只接收开启后拍摄的照片。请让应用停留在前台。机身同时记录 RAW 和 JPEG 时，可以只下载 NEF。");
-        int[] choice={camera.format};
-        a.hub.choose(s.body,CameraLink.FORMATS,choice[0],v->choice[0]=v);
+        s.info("只接收开启后新增的文件。请保持前台。「全部照片」包含 RAW 和 JPEG，接收视频时请单独选「视频」。");
+        int[] choice={camera.receiverFormat()};
+        a.hub.choose(s.body,new String[]{"全部照片","仅 RAW","JPEG / HEIF","视频"},choice[0],v->choice[0]=v);
         if(!camera.online) {
             s.info("请连接后再开启。演示相机只会生成演示 JPEG。");
             s.main("先连接相机",()->{
                 camera.format=choice[0];connectTo(0);
             });
         } else {
-            if(camera.demo) s.info("演示相机只生成 JPEG。选择「仅 RAW」时没有新照片符合条件。");
-            if(camera.canRememberReceiver()) s.toggle("下次连上这台相机自动接收新照片",camera.rememberReceiver(),camera::rememberReceiver);
+            if(camera.demo) s.info("演示相机只生成 JPEG。选择「仅 RAW」或「视频」时没有符合条件的文件。");
+            if(camera.canRememberReceiver()) s.toggle("下次连上这台相机自动接收所选格式",camera.rememberReceiver(),camera::rememberReceiver);
             s.main(camera.automatic?"更新接收格式":"开启边拍边传",()->camera.automatic(true,choice[0]));
             if(camera.automatic) fill(s.body,link("关闭边拍边传",()->{ s.close();camera.automatic(false,choice[0]); }),47);
         }
@@ -296,10 +307,10 @@ final class Devices extends Ui {
         albumTop=fill(page,col(),W);
         int position=grid==null?0:grid.getFirstVisiblePosition();
         LinearLayout filter=scrollRow(page,50,14);
-        for(int i=0;i<3;i++) {
+        for(int i=0;i<CameraLink.FORMATS.length;i++) {
             int k=i;
             put(filter,chip(CameraLink.FORMATS[i],i==showFormat,()->{
-                showFormat=k;picked.clear();selecting=false;grid=null;a.show(1);
+                showFormat=k;grid=null;a.show(1);
             }),W,34);
             gap(filter,8);
         }
@@ -325,7 +336,8 @@ final class Devices extends Ui {
                     byte[] small=photo.thumb;
                     a.art(image,photo.key+":"+small.length,()->Engine.bitmap(null,small,620));
                 }
-                TextView caption=layer(box,centered(a.library.remote(photo.key)==null?photo.name:"✓ 已导入",10.5f,FG,true),M,25,BOTTOM);
+                TextView caption=layer(box,centered(camera.imported(photo)?"✓ 已导入":photo.name,10.5f,FG,true),M,25,BOTTOM);
+                caption.setTag("imported:"+photo.key);
                 caption.setBackgroundColor(0x95000000);
                 return box;
             }
@@ -382,7 +394,7 @@ final class Devices extends Ui {
             ((BaseAdapter)grid.getAdapter()).notifyDataSetChanged();
         }
         albumEmpty.setVisibility(visible.isEmpty()?View.VISIBLE:View.GONE);
-        albumEmpty.setText(camera.loading?"正在读取相机相册…":camera.demo&&showFormat==1?"演示机仅有 JPEG，试试从读卡器导入 NEF":"暂无符合条件的照片");
+        albumEmpty.setText(camera.loading?"正在读取相机相册…":camera.demo&&showFormat==1?"演示机仅有 JPEG，试试从读卡器导入 NEF":showFormat==3?"暂无可传入的视频":"暂无符合条件的文件");
         albumBars();
         if(a.viewer!=null&&a.viewer.camera()) a.viewer.updateList();
         grid.post(this::nearEnd);scheduleGrid();
@@ -430,9 +442,38 @@ final class Devices extends Ui {
         picked.clear();selecting=false;
         if(grid!=null&&a.tab==1) {((BaseAdapter)grid.getAdapter()).notifyDataSetChanged();albumBars();}
     }
+    void markImported(Ptp.Photo photo) {
+        if (grid==null || !grid.isAttachedToWindow()) return;
+        // 只更新在屏的标签，避免一次下载完成就重建网格、打断手指滑选。
+        TextView caption=grid.findViewWithTag("imported:"+photo.key);
+        if (caption!=null && camera.imported(photo)) caption.setText("✓ 已导入");
+    }
+
+    static final class CardSelection {
+        final List<Ptp.Photo> files=new ArrayList<>();
+        final Set<String> visibleKeys=new HashSet<>();
+        final int hidden;
+        final boolean allVisible;
+        CardSelection(List<Ptp.Photo> loaded,List<Ptp.Photo> visible,Set<String> picked) {
+            for(Ptp.Photo file:visible) visibleKeys.add(file.key);
+            int others=0;
+            for(Ptp.Photo file:loaded) if(picked.contains(file.key)) {
+                files.add(file);
+                if(!visibleKeys.contains(file.key)) others++;
+            }
+            hidden=others;
+            allVisible=!visible.isEmpty() && picked.containsAll(visibleKeys);
+        }
+        void toggleVisible(Set<String> picked) {
+            if(allVisible) picked.removeAll(visibleKeys); else picked.addAll(visibleKeys);
+        }
+    }
+
     private void albumBars() {
         albumTop.removeAllViews();albumActions.removeAllViews();
-        LinearLayout top=fill(albumTop,header(selecting?"已选 "+picked.size()+" 张":camera.demo?"演示相册":"相机相册"),56);
+        CardSelection selection=selecting?new CardSelection(camera.photos,visible,picked):null;
+        String unit=(selecting?selection.files:visible).stream().anyMatch(p->p.movie)?" 项":" 张";
+        LinearLayout top=fill(albumTop,header(selecting?"已选 "+selection.files.size()+unit:camera.demo?"演示相册":"相机相册"),56);
         put(top,link(selecting?"取消":"选择",()->{
             if(selecting) clearSelection();
             else {selecting=true;((BaseAdapter)grid.getAdapter()).notifyDataSetChanged();albumBars();}
@@ -440,22 +481,21 @@ final class Devices extends Ui {
         if(!selecting) put(top,icon("refresh","刷新相机相册",FG,false,()->{ picked.clear();camera.refresh(); }),42,44);
         put(top,icon("download","传输队列",FG,true,this::queue),38,38);
         if(!selecting) {
-            String caption=camera.loading?"正在读取…  ·  "+visible.size()+" 张":"轻点看大图  ·  点「选择」后可滑动多选";
+            String caption=camera.loading?"正在读取…  ·  "+visible.size()+unit:
+                showFormat==3?"轻点看封面  ·  下载后到图库回放":"轻点看大图  ·  点「选择」后可滑动多选";
             fill(albumActions,hint(caption),37);
             return;
         }
+        if(selection.hidden>0) fill(albumActions,hint("已选的 "+selection.hidden+" 项在其他筛选中，将一并传入"),29);
         LinearLayout bar=fill(albumActions,row(),67);pad(bar,14,5,14,9);
-        boolean all=!visible.isEmpty()&&picked.size()==visible.size();
-        put(bar,link(all?"取消全选":camera.more()?"全选已加载":"全选",()->{
-            picked.clear();if(!all) for(Ptp.Photo p:visible) picked.add(p.key);
+        put(bar,link(selection.allVisible?"取消全选":camera.more()?"全选已加载":"全选",()->{
+            selection.toggleVisible(picked);
             ((BaseAdapter)grid.getAdapter()).notifyDataSetChanged();albumBars();
-        }),W,44);
+        }),W,44).setEnabled(!visible.isEmpty());
         gap(bar,7);
-        flex(bar,button(picked.isEmpty()?"横向滑动多选":"下载 "+picked.size()+" 张原件",!picked.isEmpty(),()->{
-            if(picked.isEmpty()) {a.toast("横向起划，停在边缘可以继续滚动");return;}
-            List<Ptp.Photo> list=new ArrayList<>();
-            for(Ptp.Photo p:visible) if(picked.contains(p.key)) list.add(p);
-            clearSelection();camera.add(list);queue();
+        flex(bar,button(selection.files.isEmpty()?"横向滑动多选":"下载 "+selection.files.size()+unit+"原件",!selection.files.isEmpty(),()->{
+            if(selection.files.isEmpty()) {a.toast("横向起划，停在边缘可以继续滚动");return;}
+            clearSelection();camera.add(selection.files);queue();
         }),47);
     }
 
@@ -520,9 +560,14 @@ final class Devices extends Ui {
         if(!camera.online) return offline("遥控拍摄",2);
         LinearLayout page=col();pad(page,0,0,0,14);
         LinearLayout top=fill(page,header(camera.demo?"演示遥控":"遥控拍摄"),55);
-        put(top,icon("bolt","边拍边传",camera.automatic?GOLD:FG,false,this::autoTransfer),42,43);
-        put(top,icon("download","传输队列",FG,false,this::queue),42,43);
-        put(top,icon("refresh","刷新参数",FG,false,()->{ if(camera.demo) a.toast("演示参数已更新");else camera.refreshProps(); }),42,43);
+        put(top,icon("hist","实时直方图",histogramOn?GOLD:FG,false,()->{
+            histogramOn=!histogramOn;
+            sampledAt=0;
+            a.show(2);
+        }),38,43);
+        put(top,icon("bolt","边拍边传",camera.automatic?GOLD:FG,false,this::autoTransfer),38,43);
+        put(top,icon("download","传输队列",FG,false,this::queue),38,43);
+        put(top,icon("refresh","刷新参数",FG,false,()->{ if(camera.demo) a.toast("演示参数已更新");else camera.refreshProps(); }),38,43);
         FrameLayout preview=fill(page,new FrameLayout(a),Math.min(350,Math.max(217,Math.round(a.getResources().getConfiguration().screenWidthDp*.70f))));
         preview.setBackgroundColor(Color.BLACK);
         scene=layer(preview,new ImageView(a),M,M,CENTER);
@@ -531,17 +576,59 @@ final class Devices extends Ui {
         guideLines=layer(preview,new View(a){
             @Override protected void onDraw(Canvas canvas) {
                 Bitmap source=camera.liveImage();
-                if(!gridOn||!camera.live||source==null||source.isRecycled()) return;
+                if(!camera.live||source==null||source.isRecycled()) return;
                 float scale=Math.min(getWidth()/(float)source.getWidth(),getHeight()/(float)source.getHeight());
                 float width=source.getWidth()*scale,height=source.getHeight()*scale;
                 float left=(getWidth()-width)*.5f,top=(getHeight()-height)*.5f;
                 Paint p=new Paint();p.setColor(0x80ffffff);p.setStrokeWidth(1.6f);
-                for(int k=1;k<=2;k++) {
+                if(gridOn) for(int k=1;k<=2;k++) {
                     float x=left+width*k/3f,y=top+height*k/3f;
                     canvas.drawLine(x,top,x,top+height,p);canvas.drawLine(left,y,left+width,y,p);
                 }
+                if (histogramOn && histogram!=null && histogram[128]>0) {
+                    int bottom=getHeight()-dp(14), x=dp(14), w=dp(113), h=dp(46);
+                    p.setColor(0x90000000);
+                    canvas.drawRoundRect(x-dp(4),bottom-h-dp(4),x+w+dp(4),bottom+dp(4),dp(7),dp(7),p);
+                    p.setColor(FG);
+                    p.setStrokeWidth(w/128f+1);
+                    for(int i=0;i<128;i++) {
+                        float pos=x+i*w/128f;
+                        canvas.drawLine(pos,bottom,pos,bottom-h*(float)Math.sqrt(histogram[i]/(double)histogram[128]),p);
+                    }
+                }
+                if (focus!=null) {
+                    float x=left+focus.x*width, y=top+focus.y*height;
+                    p.setColor(GOLD);
+                    p.setStyle(Paint.Style.STROKE);
+                    p.setStrokeWidth(dp(2));
+                    canvas.drawRoundRect(x-dp(22),y-dp(19),x+dp(22),y+dp(19),dp(5),dp(5),p);
+                }
             }
         },M,M,CENTER);
+        scene.setContentDescription("相机取景画面");
+        GestureDetector taps=new GestureDetector(a,new GestureDetector.SimpleOnGestureListener(){
+            @Override public boolean onDown(MotionEvent event) {return true;}
+            @Override public boolean onSingleTapUp(MotionEvent event) {
+                if (armed) return true;
+                if (!camera.live) { if (camera.canLive()) camera.beginLive(); return true; }
+                Bitmap image = camera.liveImage();
+                if (image==null || image.isRecycled()) return true;
+                float scale=Math.min(scene.getWidth()/(float)image.getWidth(),scene.getHeight()/(float)image.getHeight());
+                float w=image.getWidth()*scale,h=image.getHeight()*scale;
+                float u=(event.getX()-(scene.getWidth()-w)*.5f)/w,v=(event.getY()-(scene.getHeight()-h)*.5f)/h;
+                if(u>=0 && u<=1 && v>=0 && v<=1) camera.tapFocus(u,v);
+                return true;
+            }
+        });
+        scene.setOnTouchListener((v,event)->taps.onTouchEvent(event));
+        lastShot=layer(preview,new ImageView(a),62,62,END|BOTTOM);
+        lastShot.setTranslationX(-dp(10));lastShot.setTranslationY(-dp(10));
+        lastShot.setBackground(outlined(BG,11,GOLD,2));pad(lastShot,3,3);
+        lastShot.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        lastShot.setContentDescription("回看新照片");
+        touch(lastShot,this::review);
+        showCapture();
+        if(camera.live && camera.liveImage()!=null) sample(camera.liveImage());
         liveMessage=layer(preview,hint(""),M,W,CENTER);
         FrameLayout gridIcon=layer(preview,icon("grid","构图线",gridOn?GOLD:FG,true,()->{gridOn=!gridOn;a.show(2);}),36,36,END|TOP);
         gridIcon.setTranslationX(-dp(11));gridIcon.setTranslationY(dp(11));
@@ -558,8 +645,23 @@ final class Devices extends Ui {
         gap(actions,9);
         flex(actions,button("自动对焦",false,camera::focus),41);
         gap(actions,9);
-        flex(actions,button(timer==0?"定时拍摄":timer+" 秒",false,this::timing),41);
+        flex(actions,button(groupShot?"合影 10 秒":timer==0?"定时拍摄":timer+" 秒",false,this::timing),41);
         liveChanged();
+        LinearLayout options=fill(page,row(),42);
+        pad(options,14,0);
+        flex(options,chip(groupShot?"退出合影":"合影 · 10 秒后拍 3 张",groupShot,()->{
+            if(armed) return;
+            groupShot=!groupShot;
+            if(groupShot) reviewOn=true;
+            a.show(2);
+        }),34);
+        gap(options,8);
+        put(options,chip("拍后回看",reviewOn,()->{
+            if(armed) return;
+            reviewOn=!reviewOn;
+            if(!reviewOn){postImage=null;postPhoto=null;}
+            a.show(2);
+        }),W,34);
         LinearLayout panel=fill(page,col(),W);pad(panel,13,2);
         if(camera.properties.isEmpty()) {
             fill(panel,hint("当前模式没有可读取的参数，请在机身切换模式后刷新。"),64);
@@ -583,10 +685,12 @@ final class Devices extends Ui {
         FrameLayout shutter=put(fire,new FrameLayout(a),76,76);
         shutter.setBackground(outlined(0,39,FG,2.4f));
         View inside=layer(shutter,new View(a),63,63,CENTER);
-        inside.setBackground(round(camera.demo?GOLD:FG,34));shutter.setContentDescription("拍摄");
+        shutterFace=inside;
+        shutterFace.setBackground(round(armed?RED:camera.demo?GOLD:FG,34));shutter.setContentDescription(armed?"停止拍摄":"拍摄");
+        shutter.setKeepScreenOn(armed);
         touch(shutter,this::shutter);
         flex(fire,link("连接状态",this::connect),46);
-        fill(page,hint(camera.demo?"演示 JPEG  ·  不会触发真实机身":"轻点白色快门只拍一张  ·  以机身确认为准"),29);
+        fill(page,hint(groupShot?"倒计时后每隔 2 秒拍一张 · 再次点按停止":camera.demo?"演示 JPEG  ·  不会触发真实机身":"取景时可点按画面对焦 · 以机身确认为准"),29);
         return scroll(page);
     }
 
@@ -605,6 +709,7 @@ final class Devices extends Ui {
     void frame(Bitmap image) {
         if(scene!=null && a.tab==2 && camera.live) {
             scene.setImageBitmap(image);liveMessage.setVisibility(View.GONE);
+            sample(image);
             if(guideLines!=null) guideLines.invalidate();
         }
     }
@@ -613,33 +718,114 @@ final class Devices extends Ui {
         if(liveControl==null||scene==null||a.tab!=2) return;
         liveControl.setText(camera.live?"结束取景":"开启取景");
         liveMessage.setText(camera.live?"正在获取画面…":camera.canLive()?"点击下方「开启取景」":"当前模式不支持实时取景");
-        if(!camera.live) scene.setImageDrawable(null);
+        if(!camera.live) { scene.setImageDrawable(null);focus=null;histogram=null;sampledAt=0; }
         liveMessage.setVisibility(camera.live&&camera.liveImage()!=null?View.GONE:View.VISIBLE);
     }
     private void timing() {
+        if(armed) return;
         Sheet s=new Sheet("定时拍摄");
         for(int value:new int[]{0,2,5,10}) s.option("timer",value==0?"立即拍摄":value+" 秒",null,()->{
-            cancelTimer();timer=value;a.show(2);
+            cancelTimer();timer=value;groupShot=false;a.show(2);
         });
         s.info("按下快门后开始倒计时。再按一次取消，离开遥控页也会取消。");
         s.show();
     }
+    private void sample(Bitmap image) {
+        long now=android.os.SystemClock.elapsedRealtime();
+        if(histogramOn && now-sampledAt>=320) {
+            histogram=PreviewPipeline.histogram(image);
+            sampledAt=now;
+        }
+    }
+
+    void focusMark(float x,float y) {
+        focus=new PointF(x,y);
+        if(guideLines!=null) guideLines.invalidate();
+        a.main.removeCallbacks(clearPoint);
+        a.main.postDelayed(clearPoint,1300);
+    }
+
+    private void showCapture() {
+        if(lastShot==null) return;
+        lastShot.setImageBitmap(postImage);
+        lastShot.setVisibility(reviewOn && postImage!=null ? View.VISIBLE : View.GONE);
+    }
+    void postview(int token,Ptp.Photo photo,Bitmap image) {
+        if(!currentSeries(token) || !camera.online || !reviewOn || a.tab!=2) return;
+        postPhoto=photo;
+        postImage=image;
+        showCapture();
+    }
+    private void review() {
+        if(postPhoto==null || postImage==null) return;
+        Ptp.Photo shot=postPhoto;
+        int token=series;
+        Sheet s=new Sheet("拍后回看");
+        ImageView frame=fill(s.body,new ImageView(a),254);
+        frame.setImageBitmap(postImage);
+        frame.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        fill(s.body,centered(shot.name,15,FG,true),36);
+        s.info("相机新增文件的缩略图 · 请在原片中确认细节");
+        s.main("传入这张原片",()->{
+            if(camera.online && currentSeries(token)) camera.add(Collections.singletonList(shot));
+        });
+        s.show();
+    }
     private void shutter() {
-        if(armed) {cancelTimer();a.toast("已取消定时");return;}
+        if(armed) {cancelTimer();a.toast("已取消尚未发出的快门");return;}
         if(!camera.supports(0x9207)&&!camera.supports(0x100e)) {a.toast("当前模式未开放遥控拍摄");return;}
         if(camera.shooting) return;
-        countdown=timer;armed=true;tick();
+        if(groupShot && !camera.demo) {
+            int token=series;
+            confirm("合影拍摄","10 秒后拍 3 张，每张间隔 2 秒。再次点击快门可停止后续拍摄。","开始拍摄",()->{
+                if (currentSeries(token) && !armed && groupShot) startShutter();
+            });
+        } else startShutter();
+    }
+    private void startShutter() {
+        series++;
+        remaining=groupShot?3:1;
+        countdown=groupShot?10:timer;
+        armed=true;
+        postImage=null;
+        postPhoto=null;
+        showCapture();
+        syncShutter();
+        tick();
+    }
+    private void syncShutter() {
+        if(shutterFace==null) return;
+        View button=(View)shutterFace.getParent();
+        button.setContentDescription(armed?"停止拍摄":"拍摄");
+        button.setKeepScreenOn(armed);
+        shutterFace.setBackground(round(armed?RED:camera.demo?GOLD:FG,34));
     }
     private void tick() {
-        if(!camera.online||a.tab!=2||a.editor!=null) {cancelTimer();return;}
-        if(countdown==0) {armed=false;shutterNote.setText("");camera.shoot();return;}
-        shutterNote.setText(String.valueOf(countdown));
+        if(!armed || !camera.online || a.tab!=2 || a.editor!=null) {cancelTimer();return;}
+        String step=groupShot?"   "+(4-remaining)+"/3":"";
+        if(countdown==0) {
+            shutterNote.setText("拍摄中"+step);
+            camera.shoot(series,reviewOn && remaining==1);
+            return;
+        }
+        shutterNote.setText(countdown+" s"+step);
         a.main.postDelayed(tick,1000);
         countdown--;
     }
+    boolean currentSeries(int candidate) { return candidate==series; }
     void cancelTimer() {
-        a.main.removeCallbacks(tick);countdown=0;armed=false;
+        series++;
+        a.main.removeCallbacks(tick);
+        countdown=remaining=0;
+        armed=false;
         if(shutterNote!=null) shutterNote.setText("");
+        syncShutter();
     }
-    void captured() { if(shutterNote!=null) shutterNote.setText(""); }
+    void captured(int token) {
+        if(!currentSeries(token) || !armed) return;
+        if (--remaining>0) { countdown=2;tick();return; }
+        armed=false;
+        if(shutterNote!=null) shutterNote.setText("");
+        syncShutter();
+    }
 }

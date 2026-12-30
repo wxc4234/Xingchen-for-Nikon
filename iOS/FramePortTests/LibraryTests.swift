@@ -39,6 +39,46 @@ final class LibraryTests: XCTestCase {
     }
 
     @MainActor
+    func testReimportRepairsOnlyTheOriginal() async throws {
+        let index = try Paths.temporary("index.json")
+        let library = Library(catalog: index)
+        defer {
+            try? library.remove(Set(library.shots.map(\.id)))
+            try? FileManager.default.removeItem(at: index.deletingLastPathComponent())
+        }
+        let source = try XCTUnwrap(Demo.Coast.url)
+        var photo = try await library.add(source, name: "coast.jpg", origin: .phone).shot
+        photo.recipe.crop.turns = 1
+        photo.recipe.grade.exposure = 0.25
+        photo.recipe.text = "保留签名"
+        photo.stars = 4
+        photo.favorite = true
+        try library.save(photo)
+        // 相同内容从 Wi-Fi、USB 再次到达时，修复旧记录引用的文件，不把编辑历史留在坏副本上。
+        try Data([1,2,3]).write(to: photo.original)
+        let result = try await library.add(source, name: "NEW.JPG", origin: .camera, key: "new-key")
+        photo.importedFrom = "new-key"
+        XCTAssertTrue(result.isNew)
+        XCTAssertEqual(result.shot, photo)
+        XCTAssertEqual(try Data(contentsOf: photo.original), try Data(contentsOf: source))
+        try FileManager.default.removeItem(at: photo.original)
+        let incomplete = await library.unavailableImports()
+        XCTAssertEqual(incomplete, [photo.id])
+        XCTAssertEqual(photo.smartSkipReason, "原片不可用")
+        let restored = try await CableImport.add(source,name:"copy.JPG",size:photo.bytes,date:nil,to:library)
+        let available = await library.unavailableImports()
+        XCTAssertTrue(available.isEmpty)
+        XCTAssertNil(photo.smartSkipReason)
+        XCTAssertEqual(library.repairRevision, 2)
+        XCTAssertTrue(restored)
+        XCTAssertEqual(Library(catalog: index).shots, [photo])
+        XCTAssertEqual(try Data(contentsOf: photo.original), try Data(contentsOf: source))
+        let duplicate = try await library.add(source,name:"again.jpg",origin:.phone)
+        XCTAssertFalse(duplicate.isNew)
+        XCTAssertEqual(duplicate.shot, photo)
+    }
+
+    @MainActor
     func testBatchMarkSkipsMissingAndPreservesEdits() async throws {
         let index = try Paths.temporary("mark.json")
         let library = Library(catalog: index)

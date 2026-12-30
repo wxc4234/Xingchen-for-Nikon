@@ -95,25 +95,32 @@ final class Ptp implements Closeable {
         final int id;
         final String name,date,key,ext,cameraKey;
         final long length;
-        final boolean raw;
+        final boolean raw,movie;
         int sample=-1;
         byte[] thumb;
         Photo(int id,String name,String date,long length,String cameraKey) {
             this.id=id;this.name=name;this.date=date;this.length=length;this.cameraKey=cameraKey;
             ext=name.substring(name.lastIndexOf('.')+1).toUpperCase(Locale.ROOT);
             raw=Arrays.asList("NEF","NRW","DNG").contains(ext);
+            movie=Arrays.asList("MOV","MP4","M4V").contains(ext);
             key=cameraKey+"|"+id+"|"+date+"|"+length+"|"+name;
         }
         boolean matches(int format) {
-            return format==0||format==1&&raw||format==2&&!raw;
+            if (format==2) return Arrays.asList("JPG","JPEG","HIF","HEIC","HEIF").contains(ext);
+            return format==0 || format==1 && raw || format==3 && movie;
         }
-        static Photo parse(byte[] bytes,int id,String camera) throws IOException {
+        boolean receives(int format) {
+            // 「全部」浏览包含视频，既有的「全部照片」自动传输仍只接收照片。
+            return movie ? format==3 : matches(format);
+        }
+        boolean waitingForSize() {return length==0 || length==0xffffffffL;}
+        static Photo parse(byte[] bytes,int id,String camera,boolean includePending) throws IOException {
             Data d=new Data(bytes);
             int store=d.i32(),format=d.u16();d.skip(2);
             long length=Integer.toUnsignedLong(d.i32());d.skip(40);
             String name=new File(d.str().replace('\\','/')).getName();
             String date=d.left()>0?d.str():"";
-            if(format==0x3001||length==0||!name.matches("(?i).+\\.(jpg|jpeg|hif|heic|heif|nef|nrw|dng|tif|tiff|png)")) return null;
+            if(format==0x3001||(!includePending && length==0)||!name.matches("(?i).+\\.(jpg|jpeg|hif|heic|heif|nef|nrw|dng|tif|tiff|png|mov|mp4|m4v)")) return null;
             return new Photo(id,name,date,length,camera+"|"+store);
         }
     }
@@ -350,8 +357,9 @@ final class Ptp implements Closeable {
         return out;
     }
 
-    Photo photo(int id) throws IOException {
-        return Photo.parse(call(0x1008,id),id,device.model+"|"+device.identity());
+    Photo photo(int id) throws IOException {return photo(id,false);}
+    Photo photo(int id,boolean includePending) throws IOException {
+        return Photo.parse(call(0x1008,id),id,device.model+"|"+device.identity(),includePending);
     }
     byte[] thumbnail(int id) throws IOException {
         if(device.has(0x100a)) {
@@ -391,13 +399,85 @@ final class Ptp implements Closeable {
         // 快门命令只发送一次，无法确认时不自动重发。
         if(device.has(0x9207)) call(0x9207,-2,0);else call(0x100e,0,0);
     }
-    byte[] liveFrame() throws IOException {
+    static final class LiveArea {
+        final int x,y,width,height;
+        LiveArea(int x,int y,int width,int height) {
+            this.x=x; this.y=y; this.width=width; this.height=height;
+        }
+        static LiveArea read(byte[] data,int header,int jpegWidth,int jpegHeight) {
+            if (jpegWidth<80 || jpegHeight<80) return null;
+            // Nikon 坐标按大端读取，只有取景 JPEG 与窗口范围同时有效才能移动焦点。
+            ByteBuffer input = ByteBuffer.wrap(data).order(ByteOrder.BIG_ENDIAN);
+            for (int base:new int[]{0,12}) {
+                if (Math.min(data.length,header)<base+16) continue;
+                input.position(base);
+                if (input.getChar()!=jpegWidth || input.getChar()!=jpegHeight) continue;
+                int wholeW=input.getChar(),wholeH=input.getChar(),w=input.getChar(),h=input.getChar();
+                int x=input.getChar()-w/2,y=input.getChar()-h/2;
+                if (x<0 || y<0 || w<32 || h<32 || wholeW>32768 || wholeH>32768 ||
+                    x+w>wholeW || y+h>wholeH || Math.abs((double)w/h*jpegHeight/jpegWidth-1)>=.15) continue;
+                return new LiveArea(x,y,w,h);
+            }
+            return null;
+        }
+        int[] point(float u,float v) {
+            if (!(u>=0 && u<=1 && v>=0 && v<=1)) return null;
+            return new int[]{x+Math.min(width-1,(int)(u*width)),y+Math.min(height-1,(int)(v*height))};
+        }
+    }
+
+    static final class LiveFrame {
+        final byte[] header, jpeg;
+        LiveFrame(byte[] data,int start,int end) {
+            header=Arrays.copyOf(data,Math.min(start,32));
+            jpeg=Arrays.copyOfRange(data,start,end);
+        }
+    }
+
+    LiveFrame liveFrame() throws IOException {
         byte[] data=call(0x9203);
         int start=-1,end=-1;
         for(int i=0;i+2<data.length;i++) if(data[i]==-1&&data[i+1]==-40&&data[i+2]==-1) {start=i;break;}
         for(int i=data.length-1;i>0;i--) if(data[i-1]==-1&&data[i]==-39) {end=i+1;break;}
         if(start<0||end<start+6) throw new IOException("机身没有返回有效的取景画面");
-        return Arrays.copyOfRange(data,start,end);
+        return new LiveFrame(data,start,end);
+    }
+
+    // 只在最新一张的 RAW + JPEG 配对内回退。写卡未完成时保留重试机会。
+    static List<Photo> reviewCandidates(List<Photo> files) {
+        Photo latest=null;
+        for(Photo item:files) {
+            if(item.movie) continue;
+            if(latest==null || item.date.compareTo(latest.date)>0 ||
+                (item.date.equals(latest.date) && Integer.compareUnsigned(item.id,latest.id)>0)) latest=item;
+        }
+        List<Photo> candidates=new ArrayList<>();
+        if(latest==null) return candidates;
+        String name=latest.name.substring(0,latest.name.lastIndexOf('.')+1);
+        for(Photo item:files) {
+            if(!item.movie && !item.waitingForSize() && latest.date.equals(item.date)
+                && name.equalsIgnoreCase(item.name.substring(0,item.name.lastIndexOf('.')+1))) candidates.add(item);
+        }
+        candidates.sort((a,b)->a.raw==b.raw ? Integer.compareUnsigned(b.id,a.id) : a.raw?1:-1);
+        return candidates;
+    }
+
+    Photo latestPhoto(Set<Integer> before) throws IOException {
+        List<Photo> added=new ArrayList<>();
+        int inspected=0;
+        for (int handle:handles()) {
+            if (before.contains(handle)) continue;
+            if (++inspected>8) break;
+            Photo item=photo(handle,true);
+            if (item!=null) added.add(item);
+        }
+        for (Photo item:reviewCandidates(added)) {
+            try {
+                item.thumb=thumbnail(item.id);
+                if (item.thumb!=null && item.thumb.length>0) return item;
+            } catch (Reply unavailable) { }
+        }
+        return null;
     }
 
     // 只记录机身回复成功的偏移量。强退后丢弃未确认的末段，再向机身核对尾部。
@@ -443,7 +523,9 @@ final class Ptp implements Closeable {
         };
     }
     boolean download(Photo p,File file,LongConsumer progress,BooleanSupplier pause) throws IOException {
-        if(p.length<=0||p.length>MAX) throw new IOException("超过 160 MiB，请使用读卡器导入");
+        if(p.movie) {
+            if(p.length<=0 || p.length>=0xffffffffL) throw new IOException("相机未提供准确的视频长度，请使用 USB 或读卡器");
+        } else if(p.length<=0||p.length>MAX) throw new IOException("超过 160 MiB，请使用读卡器导入");
         Photo check=photo(p.id);
         if(check==null||!check.key.equals(p.key)) throw new IOException("相机文件已变更，请重新选片");
         if(pause.getAsBoolean()) return false;
@@ -490,6 +572,7 @@ final class Ptp implements Closeable {
                 }
             }
             if(pause.getAsBoolean()) return false;
+            if(p.length>MAX) throw new IOException("机身不支持大文件分段，请使用 USB 或读卡器");
             dst.setLength(0);dst.seek(0);progress.accept(0);
             int n=receive(0x1009,new int[]{p.id},file,dst,0,(int)p.length,progress,pause);
             if(n<0) return false;

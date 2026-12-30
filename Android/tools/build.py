@@ -62,16 +62,28 @@ def resources():
         "-A", src / "assets", "--java", work / "gen", "-o", work / "base.apk", work / "resources.zip")
 
 
+# Gradle 与直接构建使用同一份离线推理库，保留官方 AAR 中的原始字节。
+runtime = root / "app/libs/litert-1.4.0.aar"
+api = root / "app/libs/litert-api-1.4.0.aar"
+
+
 def java():
     classes = work / "classes"
     if classes.exists():
         shutil.rmtree(classes)
     classes.mkdir()
     sources = sorted((src / "java").rglob("*.java")) + sorted((work / "gen").rglob("*.java"))
-    run("javac", "-encoding", "UTF-8", "--release", "11", "-classpath", jar, "-d", classes, *sources)
+    libraries = []
+    for package in (api, runtime):
+        target = work / (package.stem + ".jar")
+        with zipfile.ZipFile(package) as archive:
+            target.write_bytes(archive.read("classes.jar"))
+        libraries.append(target)
+    classpath = os.pathsep.join(str(path) for path in [jar, *libraries])
+    run("javac", "-encoding", "UTF-8", "--release", "11", "-classpath", classpath, "-d", classes, *sources)
     run("jar", "cf", work / "code.jar", "-C", classes, ".")
     run("d8", "--release", "--min-api", setting("minSdk"), "--lib", jar, "--output", work / "dex.zip",
-        work / "code.jar")
+        work / "code.jar", *libraries)
 
 
 def sign(native_libs):
@@ -94,8 +106,11 @@ def sign(native_libs):
             for name in dex.namelist():
                 if name.endswith(".dex"):
                     apk.writestr(name, dex.read(name), compress_type=zipfile.ZIP_DEFLATED)
-        for abi, lib in native_libs.items():
-            apk.write(lib, "lib/" + abi + "/libxingchen.so", compress_type=zipfile.ZIP_STORED)
+        with zipfile.ZipFile(runtime) as archive:
+            for abi, lib in native_libs.items():
+                apk.write(lib, "lib/" + abi + "/libxingchen.so", compress_type=zipfile.ZIP_STORED)
+                binary = abi + "/libtensorflowlite_jni.so"
+                apk.writestr("lib/" + binary, archive.read("jni/" + binary), compress_type=zipfile.ZIP_STORED)
     apk = work / ("Xingchen-" + setting("versionName") + ".apk")
     run("zipalign", "-P", "16", "-f", "4", work / "base.apk", work / "aligned.apk")
     run("apksigner", "sign", "--ks", key, "--ks-key-alias", "xingchen", "--ks-pass", "file:" + str(password),

@@ -398,21 +398,21 @@ struct GuideView: View {
                 Section {
                     Toggle("打开星辰时自动连接", isOn: $camera.connectOnLaunch)
                     if camera.canRememberAutoImport {
-                        Toggle("连上这台相机后自动接收新照片", isOn: Binding(get: { camera.rememberAutoImport }, set: camera.rememberAutoImport))
+                        Toggle("连上这台相机后自动接收所选格式", isOn: Binding(get: { camera.rememberAutoImport }, set: camera.rememberAutoImport))
                     }
                 } header: { Text("智能连接") } footer: {
                     Text("保存过同一台相机的 AP 和 STA 后，星辰会根据当前网络自动选择。自动连接可能切换 Wi-Fi，手动断开后本次不再自动发起。")
                 }
                 Section("常用设置") {
                     Picker("边拍边传", selection: $camera.autoFormat) {
-                        ForEach(TransferFormat.allCases, id: \.self) { Text($0.rawValue) }
+                        ForEach(TransferFormat.allCases, id: \.self) { Text($0.autoTitle) }
                     }
                     Picker("默认导出长边", selection: $limit) {
                         Text("原尺寸").tag(0)
                         ForEach([4096, 2048, 1080], id: \.self) { Text("\($0) px") }
                     }
                     TextField("常用水印文字", text: $stamp)
-                    LabeledContent("图库原片", value: ByteCountFormatter.string(fromByteCount: library.shots.reduce(0) { $0 + $1.bytes }, countStyle: .file))
+                    LabeledContent("图库原片", value: ByteCountFormatter.string(fromByteCount: library.shots.reduce(0) { $0 + $1.bytes } + library.movies.reduce(0) { $0 + $1.bytes }, countStyle: .file))
                     if let date = Self.expiry {
                         DisclosureGroup("签名有效至 " + date.formatted(.dateTime.year().month().day().hour().minute())) {
                             Text("到期后，解锁 iPhone 并与已配对的 Mac 接入同一无线网络，在 Mac 上双击「安装或续签」。找不到手机时再用数据线。请保留本应用，避免丢失图库。")

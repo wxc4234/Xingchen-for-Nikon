@@ -4,7 +4,7 @@
 
 Xingchen (星辰) is a native iOS and Android app for the Nikon Z50II. Browse photos on your camera over Wi-Fi, develop Nikon RAW files (NEF) and add shooting settings to the finished image. Originals and edits stay on your phone. You can work offline without an account or a server.
 
-**[Release notes](https://github.com/wxc4234/Xingchen-for-Nikon/releases/tag/v1.3.0)** · [Build iOS 1.3.0](iOS/README.en.md#run-in-xcode) · [Download Android 1.1.0 APK](https://github.com/wxc4234/Xingchen-for-Nikon/releases/download/v1.3.0/Xingchen-1.1.0.apk)
+**[Release notes](https://github.com/wxc4234/Xingchen-for-Nikon/releases/tag/v1.4.0)** · [Build iOS 1.4.0](iOS/README.en.md#run-in-xcode) · [Download Android 1.2.0 APK](https://github.com/wxc4234/Xingchen-for-Nikon/releases/download/v1.4.0/Xingchen-1.2.0.apk)
 
 [Try the demo](#try-the-demo) · [Connect a camera](#connect-a-camera) · [Build for iOS](iOS/README.en.md) · [Build for Android](Android/README.en.md) · [License](#license)
 
@@ -37,6 +37,12 @@ The camera album loads more photos as you scroll. If the camera supports partial
 
 Wi-Fi carries files and remote commands over PTP/IP. Bluetooth is optional and supports discovery, reconnection and reading public device information where available. Xingchen cannot transfer photos over Bluetooth, turn on the camera hotspot or perform proprietary SnapBridge pairing. If the camera refuses a session, use a card reader.
 
+## Try Smart Looks
+
+Open the **海风** sample and tap **智能出片** to compare three suggestions. Under **参考图**, choose another photo, adjust the match strength and preview skin tone protection. Hold the image to compare, then tap **应用** to apply the result. Cancel keeps the edits you made before opening the panel.
+
+Save a look as a personal filter to preview it on a selection in **图库 → 选择 → 调色**. You can exchange JSON color recipes between iOS and Android without sharing the photos or facial data.
+
 ## Work with your photos
 
 | Goal | What to use |
@@ -45,6 +51,9 @@ Wi-Fi carries files and remote commands over PTP/IP. Bluetooth is optional and s
 | Control the camera | **遥控** exposes the controls available in the current camera mode, including live view, focus, shutter release, ISO, aperture and white balance. |
 | Choose a RAW rendering | Use **RAW 显影** for exposure and white balance or **机内色彩** for the embedded camera preview. iOS uses Core Image and Android uses LibRaw. |
 | Edit a set | Choose from 19 filters, import a 3D `.cube` LUT, crop freely or apply edits in batches. Tap **一键优化** to enhance a photo and **已优化** to turn off only the automatic adjustments. |
+| Refine a photo | Brighten a face, select a person or sky, brush over edges and adjust HSL, RGB curves, color grading or perspective. |
+| Choose a frame | Compare similar shots by sharpness, exposure and eye state. Confirm the selection yourself or match a list of filenames from a friend. |
+| Manage originals | Import photos and videos over USB, review storage and create a local backup. Backups are unencrypted and restore on the same platform only. |
 | Add shooting details | The watermark reads each photo’s camera model, focal length, aperture, shutter speed and ISO. Pick from nine type styles and six text colors. |
 | Export | Share a JPEG or PNG, keep an unchanged original or export a 16-bit TIFF for further editing. See the platform guides for differences. |
 
@@ -64,7 +73,7 @@ The iOS and Android libraries are independent. Exporting an original preserves i
 
 ## What has been tested
 
-Both apps have processed [public Z50II NEF samples](https://github.com/Himura2la/z50_2-raws) in all three compression modes. Local camera simulations cover busy responses, interrupted batches, byte-for-byte file recovery and refusing to resume on a different camera.
+Both apps have processed [public Z50II NEF samples](https://github.com/Himura2la/z50_2-raws) in all three compression modes. Local camera simulations cover busy responses, interrupted batches, byte-for-byte file recovery and refusing to resume on a different camera. USB access, tap-to-focus and sustained transfers still need testing on each camera and firmware combination.
 
 ### NEF test files
 

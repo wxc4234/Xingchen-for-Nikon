@@ -152,8 +152,8 @@ final class Hub extends Ui {
         s.head("应用");
         long sum=0;
         for(Shot p:a.library.all()) sum+=p.file.length();
-        s.info(String.format(Locale.CHINA,"星辰 Android 1.1.0  ·  图库共 %d 张  ·  原片 %.1f MB",a.library.all().size(),sum/1000000.0));
-        s.option("info","开源许可与说明","LibRaw、字体及演示样片",this::credits);
+        s.info(String.format(Locale.CHINA,"星辰 Android 1.2.0  ·  图库共 %d 张  ·  原片 %.1f MB",a.library.all().size(),sum/1000000.0));
+        s.option("info","开源许可与说明","LibRaw、LiteRT、MediaPipe、字体及样片",this::credits);
         s.show();
     }
     private boolean pref(String key) { return a.preferences.getBoolean(key,false); }
@@ -182,7 +182,8 @@ final class Hub extends Ui {
     void importMenu() {
         Sheet s=new Sheet("导入照片");
         s.option("folder","文件或读卡器","推荐用于 NEF、DNG 及 RAW + JPEG 原件",()->a.picker(true,false));
-        s.option("photos","系统图片","从手机选择一张或多张照片",()->a.picker(false,false));
+        s.option("photos","系统图片和视频","从手机选择照片、MOV、MP4 或 M4V",()->a.picker(false,false));
+        s.option("link","USB 直连相机","从 MTP/PTP 相机中选择照片和视频",()->new UsbScreen(a).show());
         s.option("camera","相机选片","连接相机并下载到星辰",()->{ if(a.camera.online)a.show(1);else a.devices.connectTo(1); });
         s.info("原片会复制到星辰图库，同一文件只保存一次。卸载前请把需要的原件另行保存。");
         s.show();
@@ -245,15 +246,20 @@ final class Hub extends Ui {
         },null);
     }
 
-    void redrawGallery() {
-        if(grid==null||a.tab!=3) return;
-        grid.setVisibility(View.VISIBLE);
-        shown=a.library.all();
-        shown.removeIf(p-> (filter==1&&!p.raw)||(filter==2&&!p.edit.styled())||(filter==3&&!p.liked)||
+    private List<Shot> filteredPhotos() {
+        List<Shot> photos=a.library.all();
+        photos.removeIf(p-> (filter==1&&!p.raw)||(filter==2&&!p.edit.styled())||(filter==3&&!p.liked)||
             (filter==4&&p.stars==0)||(filter==5&&p.edit.styled())||(filter==6&&!p.sample)||
             (!album.isEmpty()&&!p.group.equals(album))||(!query.isEmpty() &&
                !(p.name+" "+p.camera()+" "+p.spec()+" "+p.lens+" "+p.date("yyyy-MM-dd")+" "+p.group)
                    .toLowerCase(Locale.ROOT).contains(query.toLowerCase(Locale.ROOT))));
+        return photos;
+    }
+
+    void redrawGallery() {
+        if(grid==null||a.tab!=3) return;
+        grid.setVisibility(View.VISIBLE);
+        shown=filteredPhotos();
         if(sort==1) shown.sort((x,y)->Long.compare(y.taken,x.taken));
         if(sort==2) shown.sort((x,y)->Integer.compare(y.stars,x.stars));
         if(sort==3) shown.sort((x,y)->x.name.compareToIgnoreCase(y.name));
@@ -321,6 +327,16 @@ final class Hub extends Ui {
         }
         galleryChrome();
     }
+    private void smartReview(List<Shot> list) {
+        if(list.isEmpty()) { a.toast("请先导入照片"); return; }
+        new BurstStudio(a,list,this::selectPhotos).show();
+    }
+    private void selectPhotos(Set<String> result) {
+        selection.clear();
+        selection.addAll(result);
+        selecting=!selection.isEmpty();
+        redrawGallery();
+    }
     private void galleryChrome() {
         galleryBar.removeAllViews(); footer.removeAllViews();
         LinearLayout top=fill(galleryBar,header(selecting?"已选 "+selection.size()+" 张":"图库"),58);
@@ -334,22 +350,36 @@ final class Hub extends Ui {
             }),W,41);
             gap(top,6);put(top,link("取消",this::cancelSelection),W,41);
         } else {
+            put(top,icon("card","空间与备份",FG,false,()->new StorageScreen(a).show()),41,41);
             put(top,icon("plus","导入照片",FG,false,this::importMenu),41,41);
             put(top,icon("tune","搜索和排序",FG,false,this::search),41,41);
             gap(top,4);put(top,link("选择",()->{selecting=true;galleryChrome();((BaseAdapter)grid.getAdapter()).notifyDataSetChanged();}),W,42);
             LinearLayout bar=scrollRow(galleryBar,49,14);
+            if(!shown.isEmpty()) {
+                TextView review=put(bar,chip("智能选片",false,()->smartReview(shown)),W,34);
+                review.setTextColor(GOLD);
+                pad(review,10,0);
+                gap(bar,7);
+            }
+            int videos=a.library.movies.all().size();
+            if(videos>0) {
+                TextView movie=put(bar,chip("视频 "+videos,false,()->new MovieScreen(a).show()),W,34);
+                pad(movie,10,0);
+                gap(bar,7);
+            }
             for(int i=0;i<tags.length;i++) {
                 int index=i;
                 TextView t=put(bar,chip(tags[i],i==filter,()->{filter=index;gridPosition=0;redrawGallery();}),W,34);
-                if(i==filter) reveal(t);
+                pad(t,10,0);
+                if(i==filter && filter!=0) reveal(t);
                 gap(bar,7);
             }
             if(!query.isEmpty()||!album.isEmpty()) fill(galleryBar,link("清除筛选  "+query+"  "+album+"   ×",()->{query=album="";redrawGallery();}),37);
         }
         if(selecting) {
             LinearLayout bar=fill(footer,row(),63);
-            String[] icons={"tune","mark","upload","more"},labels={"调色","水印","导出","更多"};
-            for(int i=0;i<4;i++) {
+            String[] icons={"tune","mark","upload","auto","more"},labels={"调色","水印","导出","智能选片","更多"};
+            for(int i=0;i<icons.length;i++) {
                 int index=i;
                 flex(bar,tool(icons[i],labels[i],!selection.isEmpty(),()->{
                     List<Shot> items=new ArrayList<>();
@@ -358,6 +388,7 @@ final class Hub extends Ui {
                     if(index==0) batchGrade(items);
                     else if(index==1) batchMark(items);
                     else if(index==2) export(items,false);
+                    else if(index==3) smartReview(items);
                     else more(items);
                 }),M);
             }
@@ -385,7 +416,13 @@ final class Hub extends Ui {
         }
         s.main("查看照片",()->{
             query=term.getText().toString().trim();sort=chosen[0];album=group[0];gridPosition=0;redrawGallery();
-        });s.show();
+        });
+        if(!shown.isEmpty()) {
+            gap(s.body,12);
+            s.option("photos","好友选片","按当前列表匹配文件名清单",
+                ()->new FriendPicks(a,this::filteredPhotos,this::selectPhotos).input(""));
+        }
+        s.show();
     }
 
     void choose(LinearLayout parent,String[] values,int current,java.util.function.IntConsumer next) {
@@ -453,6 +490,9 @@ final class Hub extends Ui {
     }
     private void batchGrade(List<Shot> list) {
         Sheet s=new Sheet("批量调色");
+        if (!a.smartShelf.all().isEmpty() || list.stream().anyMatch(p -> p.edit.smart != null)) {
+            s.option("filters", "个人滤镜 · 批量预览", "仅替换智能效果，保留原有调节", () -> new SmartBatch(a).start(list));
+        }
         if(a.copied!=null) s.option("bookmark","粘贴调色配方","保留每张照片的裁切和水印",()->batch(list,e->e.paste(a.copied,true,false)));
         s.option("auto","逐张优化","按每张照片的光线分别分析",()->batch(list,e->{e.auto=true;if(e.autoMix==0)e.autoMix=85;}));
         s.option("undo","取消自动优化","保留手动调整",()->batch(list,e->e.auto=false));
@@ -465,6 +505,8 @@ final class Hub extends Ui {
         s.main("应用滤镜",()->batch(list,e->{ e.film=choice[0]==0?"":values[choice[0]];e.mix=a.engine.films.amount(e.film); }));
         s.show();
     }
+
+
     private void batchMark(List<Shot> list) {
         Sheet s=new Sheet("批量水印");
         Edit temp=new Edit();temp.mark=1;

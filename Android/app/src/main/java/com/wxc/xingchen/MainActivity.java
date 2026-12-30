@@ -32,6 +32,9 @@ public final class MainActivity extends Activity {
     Ui.Sheet currentSheet;
     AlbumLightbox viewer;
     EditScreen editor;
+    SmartStudio smartStudio;
+    SmartShelf smartShelf;
+    UsbScreen usb;
     Hub hub;
     Devices devices;
     CameraLink camera;
@@ -49,6 +52,7 @@ public final class MainActivity extends Activity {
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
         preferences=getSharedPreferences("star",MODE_PRIVATE);
+        smartShelf = new SmartShelf(preferences);
         library=new Library(this);
         engine=new Engine(new Films(this));
         publisher=new Publisher(this,engine);
@@ -100,6 +104,7 @@ public final class MainActivity extends Activity {
         root.post(()->{
             if(!ready||busy) return;
             if(editor!=null) editor.mount(); else show(tab);
+            if (smartStudio != null) smartStudio.mount();
         });
     }
     @Override protected void onNewIntent(Intent i) { super.onNewIntent(i); incoming(i); }
@@ -189,6 +194,7 @@ public final class MainActivity extends Activity {
     @Override protected void onDestroy() {
         if(editor!=null) editor.stop();
         if(viewer!=null) viewer.close();
+        if(usb!=null) usb.stop();
         camera.close();
         cancel=true;
         files.shutdown();images.shutdownNow();previews.shutdownNow();develop.shutdown();
@@ -238,13 +244,19 @@ public final class MainActivity extends Activity {
     void progress(String message) { main.post(()->{ if(busy) taskNote.setText(message); }); }
     void picker(boolean raw,boolean lut) {
         Intent i=new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE);
-        i.setType(raw||lut?"*/*":"image/*");
+        i.setType("*/*");
+        if(!raw && !lut) i.putExtra(Intent.EXTRA_MIME_TYPES,new String[]{"image/*","video/*"});
         i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE,!lut);
         try { startActivityForResult(i,lut?CUBE:IMPORT); } catch(ActivityNotFoundException ex) { toast("系统文件选择器不可用"); }
     }
     @Override protected void onActivityResult(int request,int result,Intent data) {
         super.onActivityResult(request,result,data);
         if(request==WIFI_SETTINGS) {devices.returnFromWifi();return;}
+        if(request==StorageScreen.EXPORT || request==StorageScreen.RESTORE) {
+            new StorageScreen(this).result(request,result,data);
+            return;
+        }
+        if (smartStudio != null && smartStudio.result(request, result, data)) return;
         if(result!=RESULT_OK||data==null) return;
         if(request==CUBE && data.getData()!=null && editor!=null) {
             Uri uri=data.getData();
@@ -276,13 +288,28 @@ public final class MainActivity extends Activity {
     }
     private void importUris(List<Uri> list) {
         pending=null;
-        if(list.size()>150) { hub.info("照片太多","请每次选择 150 张以内的照片。");return; }
+        if(list.size()>150) { hub.info("文件太多","请每次选择 150 个以内的文件。");return; }
         ArrayList<String> errors=new ArrayList<>();
+        int[] videos={0,0};
         task("正在导入",()->{
             List<Shot> imported=new ArrayList<>();
             for(int i=0;i<list.size()&&!cancel;i++) {
-                progress("导入照片  "+(i+1)+" / "+list.size());
-                try { imported.add(library.importUri(list.get(i))); }
+                progress("正在导入  "+(i+1)+" / "+list.size());
+                try {
+                    Uri uri=list.get(i);
+                    if(!"content".equals(uri.getScheme())) throw new IOException("请从系统文件选择器选择");
+                    String name=Library.display(this,uri);
+                    String mime=getContentResolver().getType(uri);
+                    if (MovieStore.accepts(name) || (mime!=null && mime.startsWith("video/"))) {
+                        if (!MovieStore.accepts(name) && !name.contains("."))
+                            name+="video/quicktime".equals(mime)?".mov":".mp4";
+                        try(InputStream input=getContentResolver().openInputStream(uri)) {
+                            if(input==null) throw new IOException("无法打开视频");
+                            if(library.movies.receive(input,name,"",()->cancel)) videos[0]++;
+                            else videos[1]++;
+                        }
+                    } else imported.add(library.importUri(uri));
+                } catch(InterruptedIOException stopped) { break; }
                 catch(Exception e) { errors.add(explain(e)); }
             }
             return imported;
@@ -290,9 +317,10 @@ public final class MainActivity extends Activity {
             hub.resetGallery();
             show(3);
             if(!errors.isEmpty()) {
-                hub.info("已导入 "+shots.size()+" 张",errors.size()+" 张无法导入\n"+errors.get(0));return;
+                hub.info("已读取 "+shots.size()+" 张照片和 "+videos[0]+" 个视频",errors.size()+" 个文件无法导入\n"+errors.get(0));return;
             }
-            if(shots.size()==1 && !cancel) open(shots.get(0));
+            if(videos[0]+videos[1]>0) toast((cancel?"已停止，":"")+"已读取 "+shots.size()+" 张照片，新增 "+videos[0]+" 个视频，跳过 "+videos[1]+" 个重复视频");
+            else if(shots.size()==1 && !cancel) open(shots.get(0));
             else toast((cancel?"导入已停止，":"")+"已读取 "+shots.size()+" 张，相同原件自动去重");
         });
     }
@@ -318,14 +346,40 @@ public final class MainActivity extends Activity {
             try(InputStream in=getAssets().open(name)) { return BitmapFactory.decodeStream(in,null,opt); }
         });
     }
+    // 快速滚动或更换滤镜时，离屏的候选图不应继续排队显影，尤其不要堵住大图的 RAW 解码。
+    void proof(ImageView v, Shot shot, Edit snapshot, int edge) {
+        String key = "proof:" + edge + ":" + shot.id + snapshot.previewKey();
+        Bitmap cached = thumbs.get(key);
+        if (cached != null) { v.setImageBitmap(cached); return; }
+        View.OnAttachStateChangeListener binding = new View.OnAttachStateChangeListener() {
+            private volatile int generation;
+            @Override public void onViewAttachedToWindow(View target) {
+                if (isDestroyed()) return;
+                int ticket = ++generation;
+                art(v, key, () -> {
+                    if (generation != ticket) return null;
+                    try { return engine.proof(shot, snapshot, edge); }
+                    catch (IOException | OutOfMemoryError error) {
+                        main.post(() -> {
+                            if (generation == ticket && key.equals(v.getTag())) {
+                                v.setImageResource(android.R.drawable.ic_menu_report_image);
+                                v.setContentDescription("预览不可用");
+                            }
+                        });
+                        return null;
+                    }
+                });
+            }
+            @Override public void onViewDetachedFromWindow(View target) { generation++; }
+        };
+        v.addOnAttachStateChangeListener(binding);
+        if (v.isAttachedToWindow()) binding.onViewAttachedToWindow(v);
+    }
+
     void thumbnail(ImageView v,Shot p) {
+        if (p.archived) return;
         Edit snapshot=p.edit.copy();
-        String key=p.id+snapshot.json().toString();
-        art(v,key,()->{
-            if(p.archived) return null;
-            Bitmap source=Engine.bitmap(p.thumb,null,406);
-            if(!snapshot.styled()) return source;
-            return engine.compose(source,p,snapshot,snapshot.auto?Tone.measure(source):null,snapshot,false,true);
-        });
+        if (snapshot.styled()) proof(v,p,snapshot,406);
+        else art(v,p.id+snapshot.previewKey(),()->Library.preview(p,406));
     }
 }

@@ -147,6 +147,7 @@ struct ExportView: View {
                     }
                 }.disabled((kind != .original && shots.contains { $0.raw && $0.profile?.mode != .native }) ||
                            (kind == .tiff && shots.contains { $0.recipe.hasDecoration || $0.recipe.raw.cameraPreview == true }))
+                CopyPicksButton(shots: shots)
                 if !failures.isEmpty && lastAction != .upload {
                     Button("仅重试失败的 \(failures.count) 张") { start(lastAction, retry: true) }
                 }

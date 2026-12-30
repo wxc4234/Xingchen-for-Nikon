@@ -148,6 +148,12 @@ final class CardPictureCache {
 }
 
 extension CameraSession {
+    func releasePreviews() {
+        cardCache.images.removeAllObjects()
+        cardCache.grids.removeAllObjects()
+        cardCache.indexes.removeAllObjects()
+    }
+
     // 分段预览只读对象的一部分。翻页时放弃后续分段，已发的事务由 call 完整读完。
     private func region(_ entry: CameraFile, _ range: Range<Int>) async throws -> Data {
         guard range.lowerBound >= 0, range.upperBound <= Int(entry.size), range.count <= 48 * 1024 * 1024 else {

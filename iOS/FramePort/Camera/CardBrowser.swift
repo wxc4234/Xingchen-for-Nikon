@@ -1,5 +1,24 @@
 import SwiftUI
 
+// 格式、搜索和「未传入」只改变可见范围。单次全选也只作用于当前筛选。
+struct CardSelection {
+    let files: [CameraFile]
+    let visibleKeys: Set<String>
+    let hidden: Int
+    let allVisible: Bool
+
+    init(loaded: [CameraFile], visible: [CameraFile], picked: Set<String>) {
+        files = loaded.filter { picked.contains($0.key) }
+        visibleKeys = Set(visible.map(\.key))
+        hidden = files.count - visibleKeys.intersection(picked).count
+        allVisible = !visibleKeys.isEmpty && visibleKeys.isSubset(of: picked)
+    }
+
+    func toggleVisible(_ picked: Set<String>) -> Set<String> {
+        allVisible ? picked.subtracting(visibleKeys) : picked.union(visibleKeys)
+    }
+}
+
 struct CardBrowser: View {
     @EnvironmentObject private var camera: CameraStore
     @EnvironmentObject private var library: Library
@@ -13,7 +32,22 @@ struct CardBrowser: View {
     @State private var openingImage: UIImage?
     @State private var query = ""
 
-    private var saved: Set<String> { Set(library.shots.compactMap(\.importedFrom)) }
+    private struct Scan: Equatable {
+        let online: Bool
+        let refresh: Int
+        let repair: Int
+    }
+    @State private var reloadCount = 0
+    @State private var missing = Set<UUID>()
+
+    private var saved: Set<String> {
+        guard camera.simulated || camera.info?.identity.isEmpty == false else { return [] }
+        let keys = Set(library.shots.compactMap { missing.contains($0.id) ? nil : $0.importedFrom }
+                       + library.movies.compactMap { missing.contains($0.id) ? nil : $0.importedFrom })
+        // 没有拍摄日期的卡片条目可能重用句柄，不据此隐藏新文件。
+        if camera.simulated { return keys }
+        return keys.subtracting(camera.files.lazy.filter { $0.dateString.isEmpty }.map(\.key))
+    }
     private var filtered: [CameraFile] {
         let done = saved
         return camera.files.filter {
@@ -23,9 +57,11 @@ struct CardBrowser: View {
     }
 
     var body: some View {
+        let visible = filtered
+        let selection = CardSelection(loaded: camera.files, visible: visible, picked: selected)
         VStack(spacing: 9) {
             HStack(spacing: 6) {
-                Text(selecting ? "已选 \(selected.count) 张" : "相机相册").font(.title2.bold()).lineLimit(1).minimumScaleFactor(0.75)
+                Text(selecting ? "已选 \(selection.files.count) \(selection.files.contains(where: \.movie) ? "项" : "张")" : "相机相册").font(.title2.bold()).lineLimit(1).minimumScaleFactor(0.75)
                 Spacer()
                 if camera.online {
                     Button(selecting ? "取消" : "选择") {
@@ -48,11 +84,11 @@ struct CardBrowser: View {
                     if camera.waitingForWiFi { Button("已唤醒，立即重试") { camera.retryAfterWake() } }
                     Button("取消重连") { camera.disconnect(abrupt: true) }
                 } else {
-                    EmptyPanel(symbol: "sdcard", title: "连接后就能挑选原片", message: camera.message ?? "支持 NEF、JPEG 和 HEIF。照片传到图库后，可以离线调色或分享。", actionTitle: "连接相机") { routes.quickConnect(camera) }
+                    EmptyPanel(symbol: "sdcard", title: "连接后就能挑选原片", message: camera.message ?? "可传照片和视频原件。传入图库后，可以离线调色、回放或分享。", actionTitle: "连接相机") { routes.quickConnect(camera) }
                 }
                 Spacer()
             } else {
-                browser
+                browser(visible, selection: selection)
             }
         }
         .fullScreenCover(item: $preview, onDismiss: {
@@ -67,9 +103,11 @@ struct CardBrowser: View {
                 pendingSave = $0.file
             }
         }
-        .onChange(of: filter) { _, _ in selected.removeAll() }
-        .onChange(of: query) { _, _ in selected.removeAll() }
-        .onChange(of: untransferred) { _, _ in selected.removeAll() }
+        .task(id: Scan(online: camera.online, refresh: reloadCount, repair: library.repairRevision)) {
+            guard camera.online else { return }
+            let result = await library.unavailableImports()
+            if !Task.isCancelled { missing = result }
+        }
         .onChange(of: camera.online) { _, online in
             selected.removeAll()
             selecting = false
@@ -85,13 +123,13 @@ struct CardBrowser: View {
         guard !camera.loading else { return }
         selected.removeAll()
         selecting = false
+        reloadCount &+= 1
         camera.refresh()
     }
 
-    private var browser: some View {
-        let displayed = filtered
+    private func browser(_ displayed: [CameraFile], selection: CardSelection) -> some View {
         let imported = saved
-        let chosen = displayed.filter { selected.contains($0.key) }
+        let chosen = selection.files
         return VStack(spacing: 9) {
             HStack {
                 if camera.simulated { Label("演示相机", systemImage: "play.circle") }
@@ -100,7 +138,7 @@ struct CardBrowser: View {
                 Button(camera.auto ? "边拍边传 · 开启" : "边拍边传") { routes.panel = .auto }
             }.font(.footnote).padding(.horizontal, 18)
             Picker("文件格式", selection: $filter) {
-                ForEach([TransferFormat.all, .raw, .rendered], id: \.self) { Text($0.rawValue) }
+                ForEach([TransferFormat.all, .raw, .rendered, .movies], id: \.self) { Text($0.rawValue) }
             }.pickerStyle(.segmented).padding(.horizontal, 18)
             HStack {
                 Image(systemName: "magnifyingglass")
@@ -113,10 +151,10 @@ struct CardBrowser: View {
                 }
                 Spacer()
                 if camera.loading { ProgressView().controlSize(.small) }
-                Text("\(displayed.count) 张\(camera.more ? "+" : "")").foregroundStyle(Color.subtle).monospacedDigit()
+                Text("\(displayed.count) \(displayed.contains(where:\.movie) ? "项" : "张")\(camera.more ? "+" : "")").foregroundStyle(Color.subtle).monospacedDigit()
                 if selecting {
-                    Button(!displayed.isEmpty && chosen.count == displayed.count ? "取消全选" : "全选已加载") {
-                        selected = chosen.count == displayed.count ? [] : Set(displayed.map(\.key))
+                    Button(selection.allVisible ? "取消全选" : "全选已加载") {
+                        selected = selection.toggleVisible(selected)
                     }.disabled(displayed.isEmpty)
                 }
             }.font(.subheadline).padding(.horizontal, 18).frame(minHeight: 30)
@@ -133,7 +171,7 @@ struct CardBrowser: View {
                                 Text(query.isEmpty && filter == .all && !untransferred ? "正在读取相册" : "正在存储卡中查找")
                                     .smallCaption()
                             }.allowsHitTesting(false)
-                        } else { Text("暂时没有符合条件的照片").smallCaption().allowsHitTesting(false) }
+                        } else { Text(filter == .movies ? "暂时没有可传入的视频" : "暂时没有符合条件的文件").smallCaption().allowsHitTesting(false) }
                     }
                 }
             if let problem = camera.galleryError {
@@ -143,10 +181,13 @@ struct CardBrowser: View {
                 }.padding(.horizontal, 16)
             }
             if selecting {
+                if selection.hidden > 0 {
+                    Text("已选的 \(selection.hidden) 项在其他筛选中，将一并传入").smallCaption()
+                }
                 Group {
                     if !chosen.isEmpty {
                         let size = chosen.reduce(Int64(0)) { $0 + Int64($1.size) }
-                        Button("传入图库  ·  \(chosen.count) 张  \(ByteCountFormatter.string(fromByteCount: size, countStyle: .file))") {
+                        Button("传入图库  ·  \(chosen.count) \(chosen.contains(where:\.movie) ? "项" : "张")  \(ByteCountFormatter.string(fromByteCount: size, countStyle: .file))") {
                             camera.enqueue(chosen)
                             selected.removeAll()
                             selecting = false
@@ -191,7 +232,7 @@ struct QueueView: View {
         NavigationStack {
             VStack {
                 if camera.jobs.isEmpty {
-                    EmptyPanel(symbol: "arrow.down.to.line", title: "暂无传输任务", message: "在相机相册选中照片，传输进度会显示在这里。", actionTitle: "去选片") { dismiss(); routes.tab = .card }
+                    EmptyPanel(symbol: "arrow.down.to.line", title: "暂无传输任务", message: "在相机相册选中照片或视频，传输进度会显示在这里。", actionTitle: "去选片") { dismiss(); routes.tab = .card }
                 } else {
                     List {
                         Section {
@@ -253,22 +294,22 @@ struct AutoView: View {
             Form {
                 Section {
                     if camera.online {
-                        Toggle("自动传入新照片", isOn: Binding(get: { camera.auto }, set: camera.setAuto))
+                        Toggle(camera.receiverFormat == .movies ? "自动传入新视频" : "自动传入新照片", isOn: Binding(get: { camera.auto }, set: camera.setAuto))
                         if camera.canRememberAutoImport {
-                            Toggle("下次连上这台相机也自动开启", isOn: Binding(get: { camera.rememberAutoImport }, set: camera.rememberAutoImport))
+                            Toggle("下次连接也自动接收所选格式", isOn: Binding(get: { camera.rememberAutoImport }, set: camera.rememberAutoImport))
                         }
                     } else {
                         Button("先连接相机") { routes.quickConnect(camera) }
                     }
                 } footer: {
-                    Text(camera.simulated ? "演示相机只产生样片 JPEG，将忽略格式筛选。" : "仅接收开启后新拍摄的照片。回到前台或重连原相机后会检查漏传的照片，手动断开会停止接收。")
+                    Text(camera.simulated ? "演示相机只产生样片 JPEG，照片模式下均可接收。选择「视频」时没有可接收的文件。" : "只接收开启后新增的文件。回到前台或重连原相机后会检查漏传，手动断开会停止接收。")
                 }
                 Section("自动接收的格式") {
-                    Picker("格式", selection: $camera.autoFormat) {
-                        ForEach(TransferFormat.allCases, id: \.self) { Text($0.rawValue) }
-                    }.pickerStyle(.inline).labelsHidden().disabled(camera.simulated)
+                    Picker("格式", selection: $camera.receiverFormat) {
+                        ForEach(TransferFormat.allCases, id: \.self) { Text($0.autoTitle) }
+                    }.pickerStyle(.inline).labelsHidden()
                 }
-                Section { Text("RAW + JPEG 同拍时，选「仅 RAW」可只传 NEF。选「全部」会保留两个文件。").smallCaption() }
+                Section { Text("RAW + JPEG 同拍时，选「仅 RAW」可只传 NEF。选「全部照片」会保留两个文件。要接收视频，请单独选「视频」。").smallCaption() }
             }
             .navigationTitle("边拍边传").navigationBarTitleDisplayMode(.inline)
             .toolbar { Button("完成") { dismiss() } }

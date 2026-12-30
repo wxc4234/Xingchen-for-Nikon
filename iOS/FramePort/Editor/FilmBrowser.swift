@@ -65,6 +65,12 @@ struct FilmBrowser: View {
         return preview
     }
 
+    private func sample(_ look: SmartLook) -> Recipe {
+        var grade = recipe.grade
+        grade.smart = look
+        return Recipe(raw: recipe.raw, grade: grade, crop: recipe.crop)
+    }
+
     var body: some View {
         VStack(spacing: 4) {
             FilmCategories(selected: $group)
@@ -72,6 +78,16 @@ struct FilmBrowser: View {
                 LazyHStack(spacing: 10) {
                     choice(.neutral)
                     if group == .personal {
+                        ForEach(library.smartLooks, id: \.name) { look in
+                            let selected = recipe.grade.smart?.name == look.name && look.samePalette(as: recipe.grade.smart)
+                            Button {
+                                change { $0.grade.smart = look }
+                                library.toast("已套用，可在「智能出片」调整强度")
+                            } label: {
+                                StyleThumb(shot: shot, recipe: sample(look), title: look.name, active: selected, compact: true)
+                            }.accessibilityLabel("个人滤镜" + look.name)
+                                .accessibilityAddTraits(selected ? .isSelected : [])
+                        }
                         ForEach(library.looks) { look in
                             Button { change { $0.grade = look.grade } } label: {
                                 StyleThumb(shot: shot, recipe: Recipe(raw: recipe.raw, grade: look.grade, crop: recipe.crop),

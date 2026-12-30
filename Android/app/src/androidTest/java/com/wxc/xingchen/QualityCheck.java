@@ -31,6 +31,22 @@ public final class QualityCheck extends Instrumentation {
             Context ctx=getTargetContext();
             if(args!=null && "wifi".equals(args.getString("only"))) {
                 wifi(ctx);
+            } else if (args != null && "receive".equals(args.getString("only"))) {
+                ReceiverChecks.run(this, this::record);
+            } else if (args != null && "precision".equals(args.getString("only"))) {
+                PrecisionChecks.run(ctx, this::record);
+            } else if (args != null && "burst".equals(args.getString("only"))) {
+                BurstChecks.run(ctx, this::record);
+            } else if (args != null && "movies".equals(args.getString("only"))) {
+                MovieChecks.run(ctx, this::record);
+            } else if (args != null && "usb".equals(args.getString("only"))) {
+                USBImportChecks.run(ctx, this::record);
+            } else if (args != null && "archive".equals(args.getString("only"))) {
+                ArchiveChecks.run(ctx, this::record);
+            } else if (args != null && "portable".equals(args.getString("only"))) {
+                PortableColorChecks.run(ctx, this::record);
+            } else if (args != null && "smart".equals(args.getString("only"))) {
+                SmartChecks.run(ctx, this::record);
             } else {
                 photos(ctx);
             }

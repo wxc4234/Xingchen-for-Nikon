@@ -9,6 +9,8 @@ import android.provider.OpenableColumns;
 import android.util.AtomicFile;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.util.function.BooleanSupplier;
 import java.security.*;
 import java.text.*;
 import java.util.*;
@@ -18,6 +20,7 @@ final class Library {
     static final long MAX_BYTES=180L*1024*1024;
     static final String RAW_FILES="nef nrw dng arw cr2 cr3 raf rw2 orf pef srw";
     final File root,inbox;
+    final MovieStore movies;
     private final Context ctx;
     private final LinkedHashMap<String,Shot> map=new LinkedHashMap<>();
     private final LinkedHashMap<String,Edit> beforeBatch=new LinkedHashMap<>();
@@ -27,18 +30,18 @@ final class Library {
         root=new File(ctx.getFilesDir(),"photos");
         inbox=new File(ctx.getFilesDir(),"receiving");
         root.mkdirs(); inbox.mkdirs();
+        movies=new MovieStore(new File(ctx.getFilesDir(),"movies"));
     }
 
     synchronized void load() {
         File[] records=root.listFiles((dir,name)->name.endsWith(".json") || name.endsWith(".json.bak"));
         if(records==null) return;
-        int bad=0;
+        int bad=movies.load();
         for(File record:records) {
             try {
                 String name=record.getName().replaceFirst("\\.bak$","");
-                AtomicFile doc=new AtomicFile(new File(root,name));
-                Shot shot=Shot.read(root,new JSONObject(new String(doc.readFully(),StandardCharsets.UTF_8)));
-                if(!shot.file.isFile()||!name.equals(shot.id+".json")) { bad++; continue; }
+                Shot shot=recorded(name.substring(0,name.length()-5));
+                if(shot==null || !shot.file.isFile()) { bad++; continue; }
                 map.put(shot.id,shot);
             } catch(Exception e) { bad++; }
         }
@@ -92,6 +95,27 @@ final class Library {
             beforeBatch.put(shot.id,prior);
         }
     }
+    // 仅给成功落盘的照片建立撤销快照。重试只接受失败项，并保留同一批中已成功的快照。
+    synchronized List<Shot> applySmart(List<Shot> selection, SmartLook look, boolean retry) {
+        List<Shot> failed = new ArrayList<>();
+        boolean newBatch = !retry;
+        for (Shot shot : selection) {
+            if (shot.archived || !shot.file.isFile() || !shot.file.canRead() || shot.file.length()==0) {
+                failed.add(shot);
+                continue;
+            }
+            Edit prior = shot.edit;
+            Edit next = prior.copy();
+            next.smart = look;
+            try {
+                edit(shot, next);
+                if (newBatch) { beforeBatch.clear(); newBatch = false; }
+                beforeBatch.put(shot.id, prior);
+            } catch (IOException error) { failed.add(shot); }
+        }
+        return failed;
+    }
+
     synchronized void undo() throws IOException {
         for(String id:new ArrayList<>(beforeBatch.keySet())) {
             Shot p=map.get(id);
@@ -151,46 +175,141 @@ final class Library {
             return receive(stream,Shot.LABELS[index]+".jpg",index,"sample-"+index);
         }
     }
+    static final class Receipt {
+        final Shot shot;
+        final boolean saved;
+        Receipt(Shot shot,boolean saved) { this.shot=shot; this.saved=saved; }
+    }
+
     Shot receive(InputStream stream,String name,int index,String remote) throws IOException {
+        return receivePhoto(stream,name,index,remote).shot;
+    }
+
+    Receipt receivePhoto(InputStream stream,String name,int index,String remote) throws IOException {
         File tmp=File.createTempFile("import",".tmp",inbox);
         MessageDigest hash=digester();
         try {
             try(FileOutputStream out=new FileOutputStream(tmp); DigestOutputStream dst=new DigestOutputStream(out,hash)) {
                 copy(stream,dst,MAX_BYTES);
             }
-            String id=hex(hash.digest());
-            Shot existing=get(id);
-            if(existing!=null) {
-                if(!remote.isEmpty() && !remote.equals(existing.remote)) {
-                    existing.remote=remote;
-                    save(existing);
-                }
-                return existing;
-            }
-            Shot p=new Shot(root,id,name);
-            p.remote=remote;
-            p.added=System.currentTimeMillis();
-            metadata(tmp,p);
-            if(index>=0) p.asSample(index);
-            return insert(p,tmp);
+            return accept(tmp,hex(hash.digest()),name,index,remote,0,()->false);
         } finally { tmp.delete(); }
     }
 
-    private synchronized Shot insert(Shot p,File tmp) throws IOException {
+    static void createThumbnail(Shot p) throws IOException {
+        Bitmap thumb=null;
+        try { thumb=Engine.thumb(p,440); }
+        catch(IOException e) { if(!p.raw) throw e; p.archived=true; }
+        if(thumb!=null) {
+            try(FileOutputStream out=new FileOutputStream(p.thumb)) {
+                if(!thumb.compress(Bitmap.CompressFormat.JPEG,89,out)) throw new IOException("缩略图生成失败");
+            } finally { thumb.recycle(); }
+        }
+    }
+
+    // 清理空间只删除可重建的缩略图。首次再次使用时从原件按需读取。
+    static Bitmap preview(Shot p,int edge) throws IOException {
+        if(p.thumb.isFile()) {
+            try { return Engine.bitmap(p.thumb,null,edge); } catch(IOException ignored) {}
+        }
+        return Engine.thumb(p,edge);
+    }
+
+    synchronized long clearThumbnails() {
+        long cleared=0;
+        for(Shot shot:map.values()) {
+            if(!shot.file.isFile()) continue;
+            long size=shot.thumb.length();
+            if(shot.thumb.delete()) cleared+=size;
+        }
+        return cleared;
+    }
+
+    // 原件丢失时，启动加载会跳过它。只按新副本的完整摘要找回同一条本地记录。
+    static JSONObject record(File root,String id) throws IOException {
+        if(!id.matches("[a-f0-9]{64}")) throw new IOException("图库记录标识无效");
+        File doc=new File(root,id+".json");
+        if(!doc.exists() && !new File(doc+".bak").exists()) return null;
+        try {
+            JSONObject value=new JSONObject(new String(new AtomicFile(doc).readFully(),StandardCharsets.UTF_8));
+            if(!id.equals(value.getString("id"))) throw new IOException("原件与索引不符");
+            return value;
+        } catch(JSONException invalid) {throw new IOException("图库记录损坏，已保留旧记录",invalid);}
+    }
+
+    private Shot recorded(String id) throws IOException {
+        JSONObject data=record(root,id);
+        try {return data==null?null:Shot.read(root,data);}
+        catch(JSONException invalid) {throw new IOException("照片记录损坏，已保留旧记录",invalid);}
+    }
+
+    synchronized Shot recoverable(String id) throws IOException {
+        Shot loaded=map.get(id);
+        return loaded!=null ? loaded : recorded(id);
+    }
+    synchronized void relink(Shot saved) {map.put(saved.id,saved);}
+
+    // 仅接收已计算完整摘要的应用私有临时文件。同一文件系统内移动，不先删除目标。
+    static boolean repair(File original,File tmp,File previous) throws IOException {
+        long size=tmp.length();
+        if(size<=0 || Files.isSymbolicLink(original.toPath()) ||
+            (original.exists() && (!original.isFile() || original.length()>size)))
+            throw new IOException("原件大小或类型异常，已保留旧文件");
+        if(original.length()==size) return false;
+        // Android 应用私有目录可能禁止创建硬链接。恢复时先将短文件移入同一分区的回滚目录。
+        boolean restore=previous!=null && original.exists();
+        if(restore && !original.renameTo(previous)) throw new IOException("无法保留旧副本，请检查存储权限");
+        if(!tmp.renameTo(original)) {
+            if(restore && !previous.renameTo(original)) throw new IOException("无法还原旧副本，请检查存储空间");
+            throw new IOException("无法补全图库原件，请检查剩余空间");
+        }
+        return true;
+    }
+
+    private Receipt existing(File tmp,String id,String remote) throws IOException {
+        Shot prior=recoverable(id);
+        if(prior==null) return null;
+        boolean repaired=repair(prior.file,tmp,null);
+        relink(prior);
+        if(!remote.isEmpty() && !remote.equals(prior.remote)) {
+            String previous=prior.remote;
+            prior.remote=remote;
+            try {write(prior);}
+            catch(IOException failure) {prior.remote=previous; throw failure;}
+        }
+        return new Receipt(prior,repaired);
+    }
+
+    Receipt accept(File tmp,String id,String name,int index,String remote,long taken,BooleanSupplier canceled) throws IOException {
+        synchronized(this) {
+            if(canceled.getAsBoolean()) throw new InterruptedIOException("已停止导入");
+            Receipt prior=existing(tmp,id,remote);
+            if(prior!=null) return prior;
+        }
+        Shot p=new Shot(root,id,name);
+        p.remote=remote;
+        p.added=System.currentTimeMillis();
+        metadata(tmp,p);
+        if(index>=0) p.asSample(index);
+        if(p.taken<=0 && taken>0) p.taken=taken;
+        // 解析元数据时释放图库锁，提交前复查，避免并发导入把重复文件统计成新增。
+        synchronized(this) {
+            if(canceled.getAsBoolean()) throw new InterruptedIOException("已停止导入");
+            Receipt prior=existing(tmp,id,remote);
+            return prior!=null ? prior : new Receipt(insert(p,tmp,null),true);
+        }
+    }
+
+    synchronized Shot insert(Shot p,File tmp,File prepared) throws IOException {
         Shot prior=map.get(p.id);
         if(prior!=null) return prior;
         File doc=new File(root,p.id+".json");
-        if(doc.exists()) throw new IOException("照片记录已存在，请先检查图库");
+        if(doc.exists() || new File(doc+".bak").exists() || p.file.exists())
+            throw new IOException("照片记录已存在，请先检查图库");
         if(!tmp.renameTo(p.file)) throw new IOException("写入失败，请检查剩余空间");
         try {
-            Bitmap thumb=null;
-            try { thumb=Engine.thumb(p,440); }
-            catch(IOException e) { if(!p.raw) throw e; p.archived=true; }
-            if(thumb!=null) {
-                try(FileOutputStream out=new FileOutputStream(p.thumb)) {
-                    if(!thumb.compress(Bitmap.CompressFormat.JPEG,89,out)) throw new IOException("缩略图生成失败");
-                } finally { thumb.recycle(); }
-            }
+            if(prepared==null) createThumbnail(p);
+            else if(prepared.isFile() && !prepared.renameTo(p.thumb)) throw new IOException("无法恢复缩略图");
             write(p);
             map.put(p.id,p);
             return p;

@@ -8,6 +8,10 @@ The root [MITNC-1.0 license](LICENSE) applies to the original work the project i
 
 The Android RAW developer uses [LibRaw revision a8f6488](https://github.com/LibRaw/LibRaw/tree/a8f6488f4403ea3bd8d7ec6b16e904b2e82b89b3) under its CDDL 1.0 option. The repository includes the [upstream source archive](Android/app/src/main/cpp/third_party/libraw-a8f6488.tar.gz), [copyright and third-party notices](Android/app/src/main/assets/licenses/COPYRIGHT) and [CDDL 1.0 text](Android/app/src/main/assets/licenses/LICENSE.CDDL). The [CMake configuration](Android/app/src/main/cpp/CMakeLists.txt) verifies the archive before extraction and compilation. The archive includes the upstream licensing files.
 
+## MediaPipe and LiteRT
+
+Xingchen uses Google MediaPipe models on the device for person segmentation, face detection or facial landmarks. The iOS project includes converted Core ML models with [sources, conversion notes and the Apache 2.0 license](iOS/FramePort/Resources/PersonMatteLicense.txt). Android bundles [MediaPipe models](Android/app/src/main/assets/licenses/MediaPipe.txt) and the [LiteRT 1.4.0 runtime and API](Android/app/libs) with [license text and notices](Android/app/src/main/assets/licenses/LiteRT.txt).
+
 ## Fonts
 
 The watermark fonts come from [Google Fonts](https://github.com/google/fonts). Both the [iOS font directory](iOS/FramePort/Resources/Fonts) and the [Android font directory](Android/app/src/main/assets/fonts) contain the fonts and their SIL Open Font License notices.

@@ -4,6 +4,7 @@ import android.app.*;
 import android.content.*;
 import android.content.res.*;
 import android.graphics.*;
+import android.graphics.Insets;
 import android.graphics.drawable.*;
 import android.os.*;
 import android.text.*;
@@ -21,6 +22,25 @@ class Ui {
     static final int M=ViewGroup.LayoutParams.MATCH_PARENT,W=ViewGroup.LayoutParams.WRAP_CONTENT;
     final MainActivity a;
     Ui(MainActivity activity) { a=activity; }
+
+    Dialog fullPage(String title,LinearLayout body) {
+        Dialog dialog=new Dialog(a,android.R.style.Theme_Material_NoActionBar);
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        body.setBackgroundColor(BG);
+        body.setOnApplyWindowInsetsListener((v,bars)->{
+            Insets in=MainActivity.bars(bars);
+            v.setPadding(in.left,in.top,in.right,in.bottom);
+            return bars;
+        });
+        LinearLayout top=fill(body,row(),56);
+        put(top,icon("back","返回",FG,false,dialog::dismiss),44,M);
+        flex(top,centered(title,16,FG,true),M);
+        gap(top,44);
+        dialog.setContentView(body);
+        dialog.show();
+        dialog.getWindow().setLayout(M,M);
+        return dialog;
+    }
 
     static int dp(float d) { return Math.round(Resources.getSystem().getDisplayMetrics().density*d); }
     int px(int d) { return d<0?d:dp(d); }

@@ -2,6 +2,8 @@ package com.wxc.xingchen;
 
 import android.graphics.*;
 import android.media.ExifInterface;
+import android.util.LruCache;
+import java.util.Arrays;
 import java.io.*;
 import java.util.Locale;
 
@@ -12,7 +14,32 @@ final class Engine {
     private static native Bitmap develop(String file,int edge,int ev,int warmth,int tint,int noise,boolean recover,
                                          String tiff,int orientation) throws IOException;
     static native float[] makeLut(float[] spec);
-    private static native boolean adjust(Bitmap in,Bitmap out,float[] params,float[] table,int order);
+    private static native boolean adjust(Bitmap in,Bitmap out,float[] params,float[] table,int order,float[] smart,
+                                         float[] pro, float texture);
+    static native boolean soften(Bitmap alpha, int radius);
+    static native boolean localize(Bitmap in, Bitmap out, Bitmap alpha, float exposure, float warmth,
+                                   float saturation, float texture, boolean faceLight);
+    private ProColor lastColor;
+    private float[] colorTable;
+
+    private synchronized float[] table(ProColor color) {
+        if (!color.same(lastColor)) {
+            lastColor = color.copy();
+            colorTable = lastColor.table();
+        }
+        return colorTable;
+    }
+    private SmartLook lastSmart;
+    private float[] smartTable;
+
+    // 用不可变配方缓存最近一次计算结果，不占用或覆盖原滤镜的 LUT。
+    private synchronized float[] table(SmartLook look) {
+        if (lastSmart != look) {
+            smartTable = look.table();
+            lastSmart = look;
+        }
+        return smartTable;
+    }
     private static final Object RAW_LOCK=new Object();
     final Films films;
     Engine(Films styles) { films=styles; }
@@ -119,7 +146,8 @@ final class Engine {
         int w=in.getWidth(), h=in.getHeight();
         int rw=e.turns%2==0?w:h, rh=e.turns%2==0?h:w;
         RectF box=choosing?new RectF(0,0,1,1):e.crop;
-        if(e.turns==0 && !e.mirror && e.straight==0 && box.left==0 && box.top==0 && box.right==1 && box.bottom==1) return in;
+        boolean correct = e.vertical != 0 || e.horizontal != 0;
+        if(!correct && e.turns==0 && !e.mirror && e.straight==0 && box.left==0 && box.top==0 && box.right==1 && box.bottom==1) return in;
         int l=Math.min(rw-1,Math.max(0,Math.round(box.left*rw)));
         int t=Math.min(rh-1,Math.max(0,Math.round(box.top*rh)));
         int dw=Math.max(1,Math.round(box.right*rw)-l), dh=Math.max(1,Math.round(box.bottom*rh)-t);
@@ -132,7 +160,14 @@ final class Engine {
         canvas.rotate(angle);
         canvas.scale(e.mirror?-zoom:zoom,zoom);
         canvas.rotate(e.turns*90);
-        canvas.drawBitmap(in,-w*.5f,-h*.5f,new Paint(Paint.FILTER_BITMAP_FLAG));
+        // 未使用透视时保留原裁切的采样坐标。额外的矩阵平移会改变旋转后部分像素的插值。
+        if (correct) {
+            canvas.translate(-w*.5f,-h*.5f);
+            canvas.concat(ProColor.perspective(w,h,e.vertical,e.horizontal));
+            canvas.drawBitmap(in,0,0,new Paint(Paint.FILTER_BITMAP_FLAG));
+        } else {
+            canvas.drawBitmap(in,-w*.5f,-h*.5f,new Paint(Paint.FILTER_BITMAP_FLAG));
+        }
         return target;
     }
 
@@ -158,23 +193,53 @@ final class Engine {
         float[] k=settings(e,tone,decoded);
         boolean active=!e.film.isEmpty() && e.mix!=0;
         for(int i=0;i<17;i++) active|=k[i]!=0;
-        if(!active) return photo;
-        Films.Lut table=films.lut(e.film);
+        float[] smart = e.smart != null && e.smart.strength > 0 ? table(e.smart) : null;
+        float[] pro = e.pro == null || e.pro.empty() ? null : table(e.pro);
+        if(!active && smart == null && pro == null) return photo;
+        Films.Lut table=e.mix > 0 ? films.lut(e.film) : null;
         Bitmap output=blank(photo.getWidth(),photo.getHeight());
-        if(!adjust(photo,output,k,table==null?null:table.rgb,table==null?0:table.size))
+        if(!adjust(photo,output,k,table==null?null:table.rgb,table==null?0:table.size,smart,
+            pro, pro == null ? 0 : e.pro.values[46] / 100f))
             throw new IOException("调色失败，请尝试降低分辨率");
         return output;
     }
 
     Bitmap compose(Bitmap photo,Shot shot,Edit e,Tone tone,Edit decoded,boolean choosing,boolean release) throws IOException {
-        Bitmap view=layout(photo,e,choosing);
-        if(release && view!=photo) photo.recycle();
+        // 原始方向的局部调整优先于透视、旋转和裁切，缓存的原片不得原地修改。
+        Bitmap localized = e.local == null ? photo : e.local.apply(photo);
+        if (release && localized != photo) photo.recycle();
+        Bitmap view=layout(localized,e,choosing);
+        if ((release || localized != photo) && view != localized) localized.recycle();
         Bitmap graded=grade(view,e,tone,decoded);
         if((release||view!=photo) && graded!=view) view.recycle();
         if(choosing || (e.border==0 && e.mark==0)) return graded;
         Bitmap done=Frames.draw(graded,shot,e);
         if(graded!=done && (release||graded!=photo)) graded.recycle();
         return done;
+    }
+
+    // 只缓存小图的未调色底片，避免同一排候选滤镜反复显影。大图和导出独立持有位图。
+    private final LruCache<String, Bitmap> proofSources = new LruCache<String, Bitmap>(4 * 1024 * 1024) {
+        @Override protected int sizeOf(String key, Bitmap value) { return value.getAllocationByteCount(); }
+    };
+    private final Object proofLock = new Object();
+
+    void clearProofs() { proofSources.evictAll(); }
+
+    Bitmap proof(Shot shot, Edit e, int edge) throws IOException {
+        if (edge <= 0 || edge > 512) return export(shot, e, edge);
+        String key = shot.id + ":" + edge + ":" + shot.direction + ":" + shot.file.length() + ":" + shot.file.lastModified();
+        if (shot.raw) key += e.camera ? ":camera" : ":" + e.recover + Arrays.toString(e.raw);
+        Bitmap image;
+        synchronized (proofLock) {
+            image = proofSources.get(key);
+            if (image == null || image.isRecycled()) {
+                image = source(shot, e, edge);
+                proofSources.put(key, image);
+            }
+        }
+        // 底片可能同时被多个预览使用，合成时不允许回收或修改它。
+        return compose(image, shot, e, e.auto ? Tone.measure(image) : null, e, false, false);
     }
 
     Bitmap export(Shot shot,Edit e,int edge) throws IOException {

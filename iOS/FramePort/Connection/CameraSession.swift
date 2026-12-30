@@ -195,9 +195,9 @@ actor CameraSession {
         return Array(Set(ids)).sorted(by: >)
     }
 
-    func file(_ id: UInt32) async throws -> CameraFile? {
+    func file(_ id: UInt32, includePending: Bool = false) async throws -> CameraFile? {
         guard let info else { throw CameraFault.lost }
-        return try await CameraFile(id: id, data: readData(0x1008, [id]), device: info.model + info.identity)
+        return try await CameraFile(id: id, data: readData(0x1008, [id]), device: info.model + info.identity, includePending: includePending)
     }
 
     func thumbnail(_ id: UInt32) async throws -> Data {
@@ -240,11 +240,6 @@ actor CameraSession {
     }
 
     func liveFrame() async throws -> Data {
-        let data = try await call(0x9203)
-        guard let start = data.range(of: Data([0xff, 0xd8, 0xff])),
-              let end = data.range(of: Data([0xff, 0xd9]), options: .backwards), start.lowerBound < end.upperBound else {
-            throw CameraFault.invalid
-        }
-        return data.subdata(in: start.lowerBound..<end.upperBound)
+        try await viewfinder().jpeg
     }
 }

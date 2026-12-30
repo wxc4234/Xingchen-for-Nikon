@@ -8,6 +8,10 @@
 
 Android 的 RAW 显影使用 [LibRaw a8f6488](https://github.com/LibRaw/LibRaw/tree/a8f6488f4403ea3bd8d7ec6b16e904b2e82b89b3)，采用其提供的 CDDL 1.0 选项。随附[完整上游源码归档](Android/app/src/main/cpp/third_party/libraw-a8f6488.tar.gz)、[版权与第三方声明](Android/app/src/main/assets/licenses/COPYRIGHT)和 [CDDL 1.0 正文](Android/app/src/main/assets/licenses/LICENSE.CDDL)。构建过程在 [CMakeLists.txt](Android/app/src/main/cpp/CMakeLists.txt) 中校验归档后解压编译。归档内的其他许可与声明一并保留。
 
+## MediaPipe 与 LiteRT
+
+星辰使用 Google MediaPipe 模型在本机完成人物分割、人脸检测或五官定位。iOS 随附转换后的 Core ML 模型，详见[模型来源、转换记录与 Apache 2.0 许可](iOS/FramePort/Resources/PersonMatteLicense.txt)。Android 随附 [MediaPipe 模型及来源](Android/app/src/main/assets/licenses/MediaPipe.txt) 和 [LiteRT 1.4.0 运行库与 API](Android/app/libs)，随包保留[许可与声明](Android/app/src/main/assets/licenses/LiteRT.txt)。
+
 ## 字体
 
 iOS 和 Android 的水印字体来自 [Google Fonts](https://github.com/google/fonts)，随字体分发相应的 SIL Open Font License 和版权声明。两端各自包含一份，见 [iOS 字体目录](iOS/FramePort/Resources/Fonts)与 [Android 字体目录](Android/app/src/main/assets/fonts)。

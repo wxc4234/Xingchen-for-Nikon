@@ -1,0 +1,14 @@
+Google AI Edge / MediaPipe
+Copyright Google LLC and contributors. Apache License, Version 2.0.
+See LiteRT.txt for the license text. No change to model weights.
+
+Selfie Multiclass (256 × 256), float32 revision 1, saved as vision/selfie.tflite
+https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_multiclass_256x256/float32/1/selfie_multiclass_256x256.tflite
+
+BlazeFace short-range and Face Mesh V2 in the Face Landmarker float16 bundle, revision 1
+vision/face_detector.tflite and vision/face_landmarks_detector.tflite
+https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task
+
+LiteRT 1.4.0 and LiteRT API 1.4.0
+https://dl.google.com/dl/android/maven2/com/google/ai/edge/litert/
+The standalone on-device runtime is used without a Google Play services dependency.

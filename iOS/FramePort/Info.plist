@@ -3,7 +3,9 @@
 <plist version="1.0">
 <dict>
     <key>NSCameraUsageDescription</key>
-    <string>拍摄相机的 Wi-Fi 页面，在本机识别网络名称和密码。照片不会存入相册或上传。</string>
+    <string>拍摄相机 Wi-Fi 页面以在本机识别网络信息，或访问 USB 相机以导入所选照片和视频。</string>
+    <key>NSPhotoLibraryUsageDescription</key>
+    <string>读取外接相机上的照片和视频目录，供你选择并导入星辰图库。</string>
     <key>UIAppFonts</key>
     <array>
         <string>Fonts/Audiowide-Regular.ttf</string>
@@ -29,6 +31,7 @@
             <array>
                 <string>public.camera-raw-image</string>
                 <string>public.image</string>
+                <string>public.movie</string>
             </array>
         </dict>
     </array>

@@ -33,6 +33,40 @@ private actor BatchTrace {
     }
 }
 
+// 先发 ObjectAdded，首张目录快照已包含新片，但长度要到下一轮查询才有效。
+private actor LateWrite {
+    private weak var events: LoopbackPeer?
+    private var lists = 0
+    private(set) var lengths = [UInt32: [Int]]()
+
+    func listen(_ peer: LoopbackPeer) { events = peer }
+    func handles() async throws -> Data {
+        lists += 1
+        if lists == 2 {
+            guard let events else { throw CameraFault.lost }
+            for id: UInt32 in [42, 43] {
+                var event = Data()
+                event.put(UInt16(0x4002))
+                event.put(UInt32.max)
+                event.put(id)
+                try await events.send(.frame(8, event))
+            }
+            try await Task.sleep(for: .milliseconds(180))
+        }
+        let keys: [UInt32] = lists == 1 ? [1, 2, 3] : [1, 2, 3, 42, 43]
+        var payload = Data()
+        payload.put(UInt32(keys.count))
+        for key in keys { payload.put(key) }
+        return payload
+    }
+
+    func reported(_ key: UInt32, bytes: Int) -> Int {
+        let value = lengths[key] == nil && key >= 42 ? 0 : bytes
+        lengths[key, default: []].append(value)
+        return value
+    }
+}
+
 // 只监听测试模拟器本机。将一张可选的真实 NEF 封进 PTP/IP 包，拆开发送长度头、Data 和 EndData。
 private final class LoopbackPeer: @unchecked Sendable {
     let connection: NWConnection
@@ -41,7 +75,11 @@ private final class LoopbackPeer: @unchecked Sendable {
     let batch: [UInt32: Data]
     let trace: BatchTrace?
 
-    init(_ connection: NWConnection, _ sample: Data, batch: [UInt32: Data] = [:], trace: BatchTrace? = nil) {
+    let movie: Data?
+    let lateWrite: LateWrite?
+    init(_ connection: NWConnection, _ sample: Data, batch: [UInt32: Data] = [:], trace: BatchTrace? = nil, movie: Data? = nil, lateWrite: LateWrite? = nil) {
+        self.lateWrite = lateWrite
+        self.movie = movie
         self.connection = connection
         self.sample = sample
         self.batch = batch
@@ -113,16 +151,23 @@ private final class LoopbackPeer: @unchecked Sendable {
                     let id = try r.number(UInt32.self)
                     await trace?.record(code)
                     if code == 0x1001 { serial = await trace?.identify() }
+                    if code == 0x1007, let lateWrite {
+                        try await respond(id, with: lateWrite.handles())
+                        continue
+                    }
                     if code == 0x1008 {
                         let key = try r.number(UInt32.self)
-                        let sample = batch[key] ?? self.sample
+                        let clip = key == 43 ? movie : nil
+                        let sample = clip ?? batch[key] ?? self.sample
                         var entry = Data()
                         entry.put(UInt32(1))
-                        entry.put(UInt16(0x3800))
+                        entry.put(UInt16(clip == nil ? 0x3800 : 0x300D))
                         entry.put(UInt16(0))
-                        entry.put(UInt32(sample.count))
+                        let bytes = await lateWrite?.reported(key, bytes: sample.count) ?? sample.count
+                        entry.put(UInt32(bytes))
                         entry.append(Data(count: 40))
-                        for s in [batch.isEmpty ? "SAMPLE.NEF" : "BATCH_\(key).NEF", "20241208T165315"] {
+                        let title = lateWrite != nil ? "FRAME.JPG" : batch.isEmpty ? "SAMPLE.NEF" : "BATCH_\(key).NEF"
+                        for s in [clip == nil ? title : "CLIP.MP4", "20241208T165315"] {
                             entry.put(UInt8(s.utf16.count + 1))
                             for word in (s + "\0").utf16 { entry.put(word) }
                         }
@@ -131,7 +176,7 @@ private final class LoopbackPeer: @unchecked Sendable {
                     }
                     if code == 0x101B {
                         let key = try r.number(UInt32.self)
-                        let sample = batch[key] ?? self.sample
+                        let sample = (key == 43 ? movie : nil) ?? batch[key] ?? self.sample
                         let offset = Int(try r.number(UInt32.self))
                         let count = Int(try r.number(UInt32.self))
                         guard offset + count <= sample.count else { return }
@@ -174,6 +219,10 @@ private final class LoopbackPeer: @unchecked Sendable {
                     }
                     try await send(head + body)
                     if type == 4 {
+                        if let lateWrite {
+                            await lateWrite.listen(self)
+                            break
+                        }
                         var added = Data()
                         added.put(UInt16(0x4002))
                         added.put(UInt32.max)
@@ -239,6 +288,60 @@ final class LoopbackTests: XCTestCase {
         catch {
             XCTAssertEqual(error as? CameraFault, .timeout)
             XCTAssertGreaterThan(ContinuousClock.now - stalled, .seconds(19))
+        }
+    }
+
+    @MainActor
+    func testAutoTransferWaitsForFinalSize() async throws {
+        let path = URL.documentsDirectory.appending(path: "FramePortFixtures/Clip.mp4")
+        guard FileManager.default.fileExists(atPath: path.path) else { throw XCTSkip("请提供 Clip.mp4") }
+        let video = try Data(contentsOf: path)
+        let picture = try Data(contentsOf: XCTUnwrap(Demo.Coast.url))
+        for mode in [TransferFormat.all, .movies] {
+            let params = NWParameters.tcp
+            params.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
+            let listener = try NWListener(using: params)
+            closeAfterTest(listener)
+            let ready = expectation(description: "接收机身写卡事件")
+            listener.stateUpdateHandler = { state in if case .ready = state { ready.fulfill() } }
+            let queue = DispatchQueue(label: "FramePort.test.lateWrite")
+            let writing = LateWrite(), trace = BatchTrace(swap: false, injectProblems: false)
+            listener.newConnectionHandler = { connection in
+                connection.start(queue: queue)
+                Task { await LoopbackPeer(connection, picture, trace: trace, movie: video, lateWrite: writing).serve() }
+            }
+            listener.start(queue: queue)
+            await fulfillment(of: [ready], timeout: 5)
+            let port = try XCTUnwrap(listener.port)
+            let catalog = try Paths.temporary("catalog.json")
+            let library = Library(catalog: catalog)
+            let suite = UUID().uuidString
+            let prefs = try XCTUnwrap(UserDefaults(suiteName: suite))
+            let store = CameraStore(library: library, preferences: prefs, createSession: { _ in
+                CameraSession(command: CameraTCP(host: "127.0.0.1", port: port), event: CameraTCP(host: "127.0.0.1", port: port))
+            })
+            defer {
+                store.disconnect(abrupt: true)
+                prefs.removePersistentDomain(forName: suite)
+                for file in library.shots.map(\.original) + library.movies.map(\.url) {
+                    try? FileManager.default.removeItem(at: file)
+                }
+                try? FileManager.default.removeItem(at: catalog.deletingLastPathComponent())
+            }
+            store.connect(remember: false)
+            try await waitFor { store.files.count == 3 && !store.loading }
+            store.autoFormat = mode
+            store.setAuto(true)
+            try await waitFor { store.files.count == 5 && store.jobs.first?.state == .saved }
+            let lengths = await writing.lengths
+            XCTAssertEqual(lengths[42]?.prefix(2).map { $0 }, [0, picture.count])
+            XCTAssertEqual(lengths[43]?.prefix(2).map { $0 }, [0, video.count])
+            XCTAssertEqual(store.jobs.map(\.file.id), mode == .movies ? [43] : [42])
+            XCTAssertEqual(library.movies.count, mode == .movies ? 1 : 0)
+            XCTAssertEqual(library.shots.count, mode == .movies ? 0 : 1)
+            let file = try XCTUnwrap(library.movies.first?.url ?? library.shots.first?.original)
+            XCTAssertEqual(try Data(contentsOf: file), mode == .movies ? video : picture)
+            print("Late write auto", mode.autoTitle, "received", store.jobs.map(\.file.id), "lengths", lengths)
         }
     }
 
@@ -448,9 +551,10 @@ final class LoopbackTests: XCTestCase {
             if case .ready = state { ready.fulfill() }
         }
         let queue = DispatchQueue(label: "FramePort.test.loopback")
+        let movie = try? Data(contentsOf:url.deletingLastPathComponent().appending(path:"Clip.mp4"),options:.mappedIfSafe)
         listener.newConnectionHandler = { connection in
             connection.start(queue: queue)
-            Task { await LoopbackPeer(connection, bytes).serve() }
+            Task { await LoopbackPeer(connection, bytes, movie:movie).serve() }
         }
         listener.start(queue: queue)
         await fulfillment(of: [ready], timeout: 5)
@@ -494,6 +598,22 @@ final class LoopbackTests: XCTestCase {
             XCTAssertEqual(shot.profile?.mode, RAWProfile.inspect(url).mode)
             XCTAssertTrue(FileManager.default.contentsEqual(atPath: url.path, andPath: shot.original.path))
             print("After network handoff", shot.profile?.mode.rawValue ?? "missing")
+        }
+        if let movie, movie.count > 1000 {
+            let info = try await camera.file(43)
+            let video = try XCTUnwrap(info)
+            XCTAssertTrue(video.movie)
+            XCTAssertEqual(video.partial.pathExtension,"mp4")
+            defer { try? FileManager.default.removeItem(at:video.partial) }
+            let split = movie.count/2
+            try movie.prefix(split).write(to:video.partial)
+            let log = ProgressLog()
+            let output = try await camera.download(video) { n in await log.append(n) }
+            let amounts = await log.all
+            XCTAssertEqual(try Data(contentsOf:output),movie)
+            XCTAssertEqual(amounts.first,split)
+            XCTAssertEqual(amounts.last,movie.count)
+            print("PTP movie resumed",split,"to",movie.count,"bytes")
         }
         let receivedEvents = await events.all
         XCTAssertEqual(receivedEvents, [42])

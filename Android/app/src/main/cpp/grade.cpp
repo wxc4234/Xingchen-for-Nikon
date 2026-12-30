@@ -91,7 +91,18 @@ inline float hash(int x, int y) {
     return float(h & 65535) / 65535.f - .5f;
 }
 
-void render(const Pixels &src, Pixels &dest, float *k, const float *table, int n) {
+constexpr int smartSize = 17;
+V microDetail(const Pixels &src, V pixel, int x, int y, float amount) {
+    const int w = src.meta.width, h = src.meta.height;
+    const int r = std::max(1, std::max(w, h) / 650);
+    V avg = (rgb(src.at(std::max(0,x-r),y)) + rgb(src.at(std::min(w-1,x+r),y)) +
+             rgb(src.at(x,std::max(0,y-r))) + rgb(src.at(x,std::min(h-1,y+r)))) * .25f;
+    V d = pixel - avg;
+    return pixel + d * (amount * (amount > 0 ? 1.25f : .8f) * unit(1 - std::abs(lum(d)) * 3));
+}
+
+void render(const Pixels &src, Pixels &dest, float *k, const float *table, int n, const float *smart,
+            const float *pro, float texture) {
     const int w = src.meta.width, h = src.meta.height;
     const float gain = std::exp2(k[0] * .48f);
     const float contrast = std::exp2(k[2] * .85f);
@@ -118,6 +129,7 @@ void render(const Pixels &src, Pixels &dest, float *k, const float *table, int n
         auto *out = dest.at(0,y);
         for (int x = 0; x < w; ++x, in += 4, out += 4) {
             V p = rgb(in);
+            if (texture) p = microDetail(src, p, x, y, texture);
             if (k[11] || k[15] || k[16]) {
                 auto blur = [&](int r) {
                     return (rgb(src.at(std::max(0,x-r),y)) + rgb(src.at(std::min(w-1,x+r),y)) +
@@ -142,6 +154,8 @@ void render(const Pixels &src, Pixels &dest, float *k, const float *table, int n
                 p *= 1 - k[12] * r * r * (3 - 2 * r) * .72f;
             }
             if (k[14]) p += gray((hash(x,y) + hash(y, x+1)) * k[14] * .145f);
+            if (smart) p = lookup(smart, smartSize, p);
+            if (pro) p = lookup(pro, smartSize, p);
             p = clipped(p) * 255.f + gray(.5f);
             out[0] = uint8_t(p.x); out[1] = uint8_t(p.y); out[2] = uint8_t(p.z); out[3] = 255;
         }
@@ -169,7 +183,10 @@ extern "C" JNIEXPORT jfloatArray JNICALL Java_com_wxc_xingchen_Engine_makeLut(
 }
 
 extern "C" JNIEXPORT jboolean JNICALL Java_com_wxc_xingchen_Engine_adjust(
-        JNIEnv *env, jclass, jobject input, jobject output, jfloatArray params, jfloatArray lut, jint n) {
+        JNIEnv *env, jclass, jobject input, jobject output, jfloatArray params, jfloatArray lut, jint n,
+        jfloatArray smart, jfloatArray pro, jfloat texture) {
+    if (pro && env->GetArrayLength(pro) != smartSize * smartSize * smartSize * 3) return false;
+    if (smart && env->GetArrayLength(smart) != smartSize * smartSize * smartSize * 3) return false;
     if (env->GetArrayLength(params) != 18 || (lut && (n < 2 || n > 65 ||
         env->GetArrayLength(lut) != n*n*n*3))) return false;
     float k[18];
@@ -179,7 +196,78 @@ extern "C" JNIEXPORT jboolean JNICALL Java_com_wxc_xingchen_Engine_adjust(
         source.meta.height != dest.meta.height) return false;
     float *table = lut ? env->GetFloatArrayElements(lut, nullptr) : nullptr;
     if (lut && !table) return false;
-    render(source, dest, k, table, n);
+    float *extra = smart ? env->GetFloatArrayElements(smart, nullptr) : nullptr;
+    if (smart && !extra) {
+        if (table) env->ReleaseFloatArrayElements(lut, table, JNI_ABORT);
+        return false;
+    }
+    float *professional = pro ? env->GetFloatArrayElements(pro, nullptr) : nullptr;
+    bool success = !pro || professional != nullptr;
+    if (success) render(source, dest, k, table, n, extra, professional, texture);
+    if (professional) env->ReleaseFloatArrayElements(pro, professional, JNI_ABORT);
+    if (extra) env->ReleaseFloatArrayElements(smart, extra, JNI_ABORT);
     if (table) env->ReleaseFloatArrayElements(lut, table, JNI_ABORT);
+    return success;
+}
+
+// 两次滑动窗口只需要一条扫描线，长边 4096 时也不分配第二张全尺寸位图。
+extern "C" JNIEXPORT jboolean JNICALL Java_com_wxc_xingchen_Engine_soften(
+        JNIEnv *env, jclass, jobject alpha, jint radius) {
+    Pixels p(env,alpha);
+    if (!p.data || radius < 1 || radius > 128) return false;
+    int w=p.meta.width, h=p.meta.height;
+    std::vector<int> row(std::max(w,h));
+    for (int pass=0; pass<4; pass++) {
+        bool column=pass%2;
+        int count=column?w:h, side=column?h:w;
+        for (int i=0;i<count;i++) {
+            auto pixel=[&](int k) { return column?p.at(i,k):p.at(k,i); };
+            for (int k=0;k<side;k++) row[k]=pixel(k)[0];
+            auto value=[&](int k) { return row[std::clamp(k,0,side-1)]; };
+            int sum=0;
+            for (int j=-radius;j<=radius;j++) sum+=value(j);
+            for (int k=0;k<side;k++) {
+                auto *q=pixel(k);
+                q[0]=q[1]=q[2]=uint8_t((sum+radius)/(2*radius+1));
+                sum+=value(k+radius+1)-value(k-radius);
+            }
+        }
+    }
+    return true;
+}
+
+// 灰度蒙版可以比原图小。逐像素双线性采样，无选区的像素直接复制，避免色差。
+extern "C" JNIEXPORT jboolean JNICALL Java_com_wxc_xingchen_Engine_localize(
+        JNIEnv *env, jclass, jobject input, jobject output, jobject alpha, jfloat ev,
+        jfloat warmth, jfloat saturation, jfloat texture, jboolean faceLight) {
+    Pixels src(env,input), dst(env,output), mask(env,alpha);
+    if (!src.data || !dst.data || !mask.data || src.meta.width != dst.meta.width ||
+        src.meta.height != dst.meta.height || !mask.meta.width || !mask.meta.height) return false;
+    const int w = src.meta.width, h = src.meta.height, mw = mask.meta.width, mh = mask.meta.height;
+    const float gain = std::exp2(ev * .5f);
+    const bool protect = faceLight && ev > 0;
+    const V balance = {.14f * warmth, -.012f * warmth, -.14f * warmth};
+    for (int y = 0; y < h; y++) {
+        const float v = std::max(0.f, (y+.5f) * mh/h - .5f);
+        const int t = std::min(int(v),mh-1), b = std::min(t+1,mh-1);
+        for (int x = 0; x < w; x++) {
+            auto *in=src.at(x,y), *out=dst.at(x,y);
+            const float u=std::max(0.f, (x+.5f)*mw/w - .5f);
+            const int l=std::min(int(u),mw-1), r=std::min(l+1,mw-1);
+            auto line = [&](int iy) { return (1-(u-l))*mask.at(l,iy)[0]+(u-l)*mask.at(r,iy)[0]; };
+            const float mix = ((1-(v-t))*line(t)+(v-t)*line(b))/255.f;
+            if (mix <= 0) { __builtin_memcpy(out,in,4); continue; }
+            V base=rgb(in), p=texture ? microDetail(src,base,x,y,texture) : base;
+            float lift = gain;
+            if (protect) {
+                // 与 iOS 的线性补光曲线一致。这里的像素是显示值，用平方近似还原线性亮度。
+                const float peak = unit(std::max({p.x,p.y,p.z}));
+                lift = gain / std::sqrt(1 + (gain*gain - 1) * peak*peak);
+            }
+            p=lerp(gray(lum(p)),p,1+saturation)*lift+balance;
+            p=clipped(lerp(base,clipped(p),mix))*255.f+gray(.5f);
+            out[0]=uint8_t(p.x); out[1]=uint8_t(p.y); out[2]=uint8_t(p.z); out[3]=255;
+        }
+    }
     return true;
 }

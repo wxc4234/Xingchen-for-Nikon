@@ -15,6 +15,7 @@ import static android.view.Gravity.*;
 final class AlbumLightbox extends Ui {
     private final Dialog dialog;
     private final List<Shot> local;
+    private final boolean reviewing;
     private final List<Ptp.Photo> remote;
     private final Set<String> picked;
     private final Consumer<Ptp.Photo> download;
@@ -28,7 +29,13 @@ final class AlbumLightbox extends Ui {
 
     AlbumLightbox(MainActivity activity,List<Shot> local,List<Ptp.Photo> remote,Set<String> picked,int selected,
                   Runnable done,Consumer<Ptp.Photo> download) {
+        this(activity,local,remote,picked,selected,done,download,false);
+    }
+
+    AlbumLightbox(MainActivity activity,List<Shot> local,List<Ptp.Photo> remote,Set<String> picked,int selected,
+                  Runnable done,Consumer<Ptp.Photo> download,boolean reviewing) {
         super(activity);
+        this.reviewing = reviewing;
         this.local=local;this.remote=remote;this.picked=picked;this.download=download;
         dialog=new Dialog(a,android.R.style.Theme_Material_NoActionBar);
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
@@ -52,7 +59,7 @@ final class AlbumLightbox extends Ui {
         instruction=fill(box,hint("左右滑动切换 · 双击或捏合放大"),37);
         LinearLayout tools=fill(box,row(),70);pad(tools,15,6,15,13);
         detail=put(tools,link("精看",()->read(true)),70,46);
-        if(local!=null) {
+        if(local!=null && !reviewing) {
             put(tools,icon("upload","导出这张照片",FG,true,()->{
                 Shot shot=local.get(index);dialog.dismiss();a.hub.export(Collections.singletonList(shot),shot.archived);
             }),42,42);
@@ -110,6 +117,7 @@ final class AlbumLightbox extends Ui {
     }
     private void submit() {
         if(index>=count()||!photoId.equals(id(index))) return;
+        if(reviewing) { dialog.dismiss();return; }
         if(local!=null) {
             Shot shot=local.get(index);dialog.dismiss();a.open(shot);
         } else {
@@ -133,7 +141,7 @@ final class AlbumLightbox extends Ui {
             Shot p=local.get(item);
             title.setText(p.name);
             metadata.setText(p.spec().isEmpty()?p.date("yyyy-MM-dd HH:mm"):p.spec());
-            go.setText(p.archived?"导出原片":"编辑照片");
+            go.setText(reviewing?"返回选片":p.archived?"导出原片":"编辑照片");
         }
         finer=false;
         read(false);
@@ -152,13 +160,13 @@ final class AlbumLightbox extends Ui {
                 a.camera.inspect(remote.get(index),full,v->show(ticket,v),e->failed(ticket,e));
             } else {
                 Shot p=local.get(index);
-                Edit recipe=p.edit.copy();
+                Edit recipe=reviewing?new Edit():p.edit.copy();
                 a.develop.execute(()->{
                     if(serial!=ticket) return;
                     try {
                         if(p.archived) throw new IOException("这张原片只能导出");
                         int edge=full?(Runtime.getRuntime().maxMemory()>=320L*Ptp.MIB?4096:3072):2048;
-                        Bitmap b=a.engine.export(p,recipe,edge);
+                        Bitmap b=reviewing?Engine.thumb(p,edge):a.engine.export(p,recipe,edge);
                         CardPictures.Detail image=new CardPictures.Detail(b,recipe.styled()?"调整后预览":"图库原片",
                             !full&&Math.max(p.width,p.height)>edge);
                         a.main.post(()->show(ticket,image));

@@ -2,6 +2,7 @@ import UIKit
 import CoreImage
 import CoreImage.CIFilterBuiltins
 import ImageIO
+import CryptoKit
 
 enum ExportKind: String, CaseIterable {
     case jpg = "JPEG", heic = "HEIC", png = "PNG", tiff = "TIFF", original = "原文件"
@@ -16,10 +17,25 @@ actor RenderEngine {
     private var sensor: (id: UUID, white: Double, boost: Double, noise: Double)?
     private var plans: [UUID: (raw: RAWOptions, plan: AutoTone)] = [:]
     private var lut: (id: UUID, cube: Cube)?
+    private var smartTable: (look: SmartLook, data: Data)?
+    private var proTable: (color: ProColor, data: Data)?
     private let thumbs = NSCache<NSString, UIImage>()
     private let space = CGColorSpace(name: CGColorSpace.sRGB)!
 
     init() { thumbs.totalCostLimit = 45 * 1024 * 1024 }
+
+    func releasePreviews() {
+        SceneVision.releasePreviews()
+        thumbs.removeAllObjects()
+        lastSource = nil
+        proxy = nil
+        sensor = nil
+        lut = nil
+        smartTable = nil
+        proTable = nil
+        plans.removeAll()
+        context.clearCaches()
+    }
 
     private func source(_ photo: Shot, limit: Int, rawOptions: RAWOptions, live: Bool = false) throws -> CIImage {
         if live, let saved = lastSource, saved.id == photo.id, saved.size >= limit {
@@ -168,7 +184,8 @@ actor RenderEngine {
 
     private func develop(_ source: CIImage, recipe: Recipe, plan: AutoTone?) throws -> CIImage {
         let g = recipe.grade
-        var p = source
+        // 局部选区锚定在 EXIF 方向校正后的原片，所有几何变换均在其后应用。
+        var p = try recipe.local?.apply(to: source) ?? source
         if let plan {
             let styled = g.strength > 0 && (g.film != .neutral || g.cubeID != nil)
             p = plan.render(p, amount: g.autoMix, styled: styled)
@@ -193,7 +210,9 @@ actor RenderEngine {
         if g.sharpness > 0 {
             p = p.applyingFilter("CISharpenLuminance", parameters: ["inputSharpness": g.sharpness * 1.6])
         }
-        p = p.cropped(to: source.extent).framed(recipe.crop)
+        p = p.cropped(to: source.extent)
+        if let correction = recipe.crop.keystone { p = correction.correct(p) }
+        p = p.framed(recipe.crop)
         if g.vignette > 0 {
             p = p.applyingFilter("CIVignetteEffect", parameters: [
                 "inputCenter": CIVector(x: p.extent.midX, y: p.extent.midY),
@@ -206,7 +225,71 @@ actor RenderEngine {
                 .applyingFilter("CIColorMatrix", parameters: ["inputAVector": CIVector(x: 0, y: 0, z: 0, w: opacity)])
             p = gray.applyingFilter("CISoftLightBlendMode", parameters: ["inputBackgroundImage": p])
         }
+        // 放在原有成像链路末端、边框和水印之前，预览与原尺寸导出走同一条路径。
+        if let look = g.smart, look.strength > 0, look.valid {
+            if smartTable?.look != look {
+                smartTable = (look, look.table().withUnsafeBytes { Data($0) })
+            }
+            if let table = smartTable {
+                p = p.applyingFilter("CIColorCubeWithColorSpace", parameters: [
+                    "inputCubeDimension": SmartLook.size, "inputCubeData": table.data, "inputColorSpace": space
+                ])
+            }
+        }
+        if let pro = g.pro, !pro.isEmpty {
+            if proTable?.color != pro {
+                proTable = (pro, pro.table().withUnsafeBytes { Data($0) })
+            }
+            if let table = proTable {
+                p = p.applyingFilter("CIColorCubeWithColorSpace", parameters: [
+                    "inputCubeDimension": ProColor.side, "inputCubeData": table.data, "inputColorSpace": space
+                ])
+            }
+            p = LocalEdits.texture(p, pro[46])
+        }
         return p
+    }
+
+    // 只分析已裁切的图像，排除旧智能效果和所有装饰。保留用户的手动调色与 RAW 设置。
+    func analyze(_ shot: Shot, recipe: Recipe) throws -> SmartAnalysis {
+        var clean = recipe
+        clean.grade.smart = nil
+        clean.cameraMark = nil
+        clean.border = .off
+        clean.text = ""
+        clean.showDate = false
+        guard let image = try render(shot, clean, limit: 760, live: true).cgImage else {
+            throw Note("无法分析当前照片。")
+        }
+        // 场景推荐只看主体人脸。街景中的小人脸不影响原有自动优化的独立判断。
+        let face = TonalStats.measure(CIImage(cgImage: image), context: context)?
+            .faces.first(where: { $0.bounds.width >= 0.16 })?.brightness
+        return try SmartAnalysis.measure(image, face: face)
+    }
+
+    func reference(_ photo: Shot) throws -> (SmartAnalysis, UIImage) {
+        // 本机图库允许用已调好的色彩作参考，排除边框与水印对色彩统计的干扰。
+        var recipe = photo.recipe
+        recipe.border = .off
+        recipe.cameraMark = nil
+        recipe.text = ""
+        recipe.showDate = false
+        let image = try render(photo, recipe, limit: 512)
+        guard let cg = image.cgImage else { throw Note("无法读取参考图，请重新选择。") }
+        return try (SmartAnalysis.measure(cg), image)
+    }
+
+    func reference(_ url: URL) throws -> (SmartAnalysis, UIImage) {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { throw Note("无法读取参考图，请重新选择。") }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: 512,
+            kCGImageSourceCreateThumbnailWithTransform: true
+        ]
+        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+            throw Note("参考图解码失败，请尝试 JPEG 或 HEIC 照片。")
+        }
+        return try (SmartAnalysis.measure(image), UIImage(cgImage: image))
     }
 
     private func raster(_ p: CIImage, photo: Shot, recipe: Recipe, limit: Int) throws -> UIImage {
@@ -227,8 +310,12 @@ actor RenderEngine {
 
     func render(_ photo: Shot, _ recipe: Recipe, limit: Int = 1440, live: Bool = false) throws -> UIImage {
         try Task.checkCancellation()
-        let key: NSString? = limit > 0 && limit <= 400 && !live
-            ? (photo.id.uuidString + "-\(limit)-" + ((try? JSONEncoder.sorted.encode(recipe))?.base64EncodedString() ?? "")) as NSString : nil
+        // 缓存键只保留摘要，避免同时为每个滤镜缩略图保留整份蒙版和笔触。
+        var key: NSString?
+        if limit > 0 && limit <= 400 && !live, let encoded = try? JSONEncoder.sorted.encode(recipe) {
+            let digest = Data(SHA256.hash(data: encoded)).base64EncodedString()
+            key = "\(photo.id.uuidString)-\(limit)-\(digest)" as NSString
+        }
         if let key, let thumb = thumbs.object(forKey: key) { return thumb }
         let plan = try optimization(for: photo, recipe: recipe, live: live)
         let original = try source(photo, limit: limit, rawOptions: recipe.raw, live: live)

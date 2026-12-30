@@ -14,7 +14,7 @@ import java.util.function.*;
 import javax.net.SocketFactory;
 
 final class CameraLink {
-    static final String[] FORMATS={"全部","仅 RAW","JPEG / HEIF"};
+    static final String[] FORMATS={"全部","仅 RAW","JPEG / HEIF","视频"};
     private final MainActivity a;
     private final ExecutorService wire=Executors.newSingleThreadExecutor();
     final BluetoothLink ble;
@@ -34,11 +34,15 @@ final class CameraLink {
     volatile boolean online,connecting,demo,paused,live,working,automatic;
     boolean loading,shooting,changing;
     int format;
+    private int demoFormat;
+    int receiverFormat() {return demo?demoFormat:format;}
     String error="";
     private String identity="Nikon Z50II";
     private int destination;
     private final List<Integer> remaining=new ArrayList<>();
     private final Set<Integer> known=new HashSet<>();
+    private final Map<Integer,Integer> pendingSizes=new HashMap<>();
+    private int receiverSession;
     final List<Ptp.Photo> photos=new ArrayList<>();
     final List<Ptp.Property> properties=new ArrayList<>();
     final List<Job> jobs=new ArrayList<>();
@@ -62,7 +66,9 @@ final class CameraLink {
     private final android.util.LruCache<String,byte[]> previews=new android.util.LruCache<String,byte[]>(12*Ptp.MIB) {
         @Override protected int sizeOf(String key,byte[] value) {return Math.max(1,value.length);}
     };
-    private int liveToken;
+    private volatile int liveToken;
+    private volatile int focusSequence;
+    private Ptp.LiveArea liveArea;
     private volatile boolean foreground=true;
     private final Runnable poll=()->poll(false);
     private final Runnable liveNext=this::liveTick;
@@ -487,6 +493,7 @@ final class CameraLink {
         if(connecting||online) return;
         recovery=null;desired=null;hot.release();
         destination=target;epoch++;identity="Nikon Z50II";
+        demoFormat=0;
         sampleProps.clear();
         sample(0x5007,280,180,200,280,350,400,560,800,1100,1600);
         sample(0x500d,40,5,10,20,40,80,167,333,1000,10000);
@@ -544,6 +551,7 @@ final class CameraLink {
     void disconnect() { resetSession(true); }
     private void resetSession(boolean releaseNetwork) {
         ++epoch;++liveToken;++inspection;++tiles;
+        liveArea=null;
         wire.execute(pictures::reset);
         if(releaseNetwork) { hot.release();desired=null;router=smart=tryHotspot=false; }
         awaitingPermission=waitingNetwork=opening=false;
@@ -554,7 +562,7 @@ final class CameraLink {
         live=automatic=polling=online=connecting=demo=shooting=changing=loading=working=false;
         scene=null;paused=true;error="";known.clear();remaining.clear();photos.clear();properties.clear();
         baseline=refreshAfterQueue=propsAfterQueue=checking=false;
-        events.clear();
+        events.clear();pendingSizes.clear();receiverSession++;
         for(Job j:jobs) if(!j.finished&&!j.failed) {j.active=false;j.status="已暂停";j.rate="";}
         keepAwake();
         Ptp p=ptp;ptp=null;
@@ -611,7 +619,7 @@ final class CameraLink {
             try {
                 List<Integer> ids=p.handles();
                 post(token,()->{
-                    if(!automatic||!baseline) {known.clear();known.addAll(ids);baseline=true;}
+                    if(!automatic) {known.clear();known.addAll(ids);baseline=true;}
                     remaining.clear();remaining.addAll(ids);
                     photos.clear();loading=false;
                     morePhotos();
@@ -628,10 +636,10 @@ final class CameraLink {
         fetch(page,false);
     }
     private void fetch(List<Integer> page,boolean incoming) {
-        fetchPage(page,incoming,0,epoch);
+        fetchPage(page,incoming,0,epoch,receiverSession);
     }
-    private void fetchPage(List<Integer> page,boolean incoming,int at,int token) {
-        if(epoch!=token||demo||!online) return;
+    private void fetchPage(List<Integer> page,boolean incoming,int at,int token,int receiver) {
+        if(epoch!=token||demo||!online || (incoming && receiver!=receiverSession)) return;
         if(at>=page.size()) {
             if(incoming) {polling=false;schedule();}
             else {
@@ -646,7 +654,7 @@ final class CameraLink {
             if(!foreground) {
                 if(incoming) {polling=false;events.addAll(page.subList(at,page.size()));}
                 else {loading=false;refreshAfterQueue=true;}
-            } else a.main.postDelayed(()->fetchPage(page,incoming,at,token),350);
+            } else a.main.postDelayed(()->fetchPage(page,incoming,at,token,receiver),350);
             return;
         }
         Ptp p=ptp;
@@ -655,13 +663,16 @@ final class CameraLink {
             try {
                 List<Ptp.Photo> batch=new ArrayList<>();
                 List<Integer> finished=new ArrayList<>();
+                List<Ptp.Photo> writing=new ArrayList<>();
                 int stop=Math.min(at+(incoming||at==0?1:3),page.size());
                 for(int i=at;i<stop&&!working&&foreground;i++) {
                     if(token!=epoch) return;
                     int id=page.get(i);
                     try {
-                        Ptp.Photo photo=p.photo(id);
+                        Ptp.Photo photo=p.photo(id,incoming);
                         if(photo!=null) {
+                            // 新增文件事件可能在写卡完成前到达。长度未知时跳过本轮，不能计入 known。
+                            if(incoming && photo.waitingForSize()) {writing.add(photo);continue;}
                             boolean reusable=!photo.date.isEmpty()&&!p.device.identity().isEmpty();
                             if(reusable) photo.thumb=previews.get(photo.key);
                             if(!working&&photo.thumb==null) {
@@ -680,16 +691,23 @@ final class CameraLink {
                         }
                         finished.add(id);
                     } catch(Ptp.Reply ex) {
-                        if(ex.code!=0x2009) throw ex;
+                        if(ex.code!=0x2009 && !(incoming && ex.code==0x2019)) throw ex;
                         if(!incoming) finished.add(id);
                     }
                 }
                 post(token,()->{
                     if(incoming) {
+                        if(receiver!=receiverSession) return;
+                        for(Ptp.Photo item:writing) {
+                            if(pendingSizes.merge(item.id,1,Integer::sum)<12) continue;
+                            finished.add(item.id);
+                            if(automatic && item.receives(format)) a.toast(item.name+" 尚无有效长度，请写卡完成后在相机相册重试");
+                        }
+                        for(int id:finished) pendingSizes.remove(id);
                         known.addAll(finished);
                         for(Ptp.Photo item:batch) {
                             photos.removeIf(v->v.id==item.id);photos.add(0,item);
-                            if(automatic&&item.matches(format)) add(Collections.singletonList(item));
+                            if(automatic&&item.receives(format)) add(Collections.singletonList(item));
                         }
                     } else {
                         remaining.removeAll(finished);
@@ -704,10 +722,15 @@ final class CameraLink {
                     }
                     if(a.tab==1&&!batch.isEmpty()) a.refreshCamera();
                     int next=incoming?at+1:at+finished.size();
-                    fetchPage(page,incoming,next,token);
+                    fetchPage(page,incoming,next,token,receiver);
                 });
             } catch(Exception ex) {
-                post(token,()->{loading=false;polling=false;failure(ex);if(automatic) schedule();});
+                post(token,()->{
+                    if(incoming && receiver!=receiverSession) return;
+                    if(incoming) polling=false;else loading=false;
+                    failure(ex);
+                    if(automatic) schedule();
+                });
             }
         });
     }
@@ -722,7 +745,11 @@ final class CameraLink {
         wire.execute(()->{
             if(canceled.getAsBoolean()) return;
             try {
-                CardPictures.Detail detail=pictures.read(a,p,photo,fine,canceled);
+                CardPictures.Detail detail;
+                if (photo.movie) {
+                    byte[] poster=photo.thumb==null?p.thumbnail(photo.id):photo.thumb;
+                    detail=new CardPictures.Detail(Engine.bitmap(null,poster,720),"视频封面 · 传入后可回放",false);
+                } else detail=pictures.read(a,p,photo,fine,canceled);
                 post(token,()->{
                     if(request==inspection) receive.accept(detail);
                     else detail.image.recycle();
@@ -736,7 +763,7 @@ final class CameraLink {
         });
     }
     void sharpen(Ptp.Photo photo,Consumer<byte[]> receive) {
-        if(working||!foreground||!online||demo||ptp==null) return;
+        if(photo.movie||working||!foreground||!online||demo||ptp==null) return;
         int token=epoch,sequence=tiles;
         Ptp p=ptp;
         BooleanSupplier canceled=()->epoch!=token||sequence!=tiles||!foreground||working;
@@ -752,7 +779,7 @@ final class CameraLink {
     }
 
     private void event(int handle) {
-        if(!automatic||handle==0||handle==-1||known.contains(handle)||events.size()>=100) return;
+        if(!automatic||handle==0||handle==-1||(baseline && known.contains(handle))||events.size()>=100) return;
         events.add(handle);a.main.removeCallbacks(arrival);
         a.main.postDelayed(arrival,200);
     }
@@ -765,31 +792,44 @@ final class CameraLink {
         polling=true;fetch(page,true);
     }
     void automatic(boolean desired,int style) {
-        format=style;
-        a.preferences.edit().putInt("transfer-format",style).apply();
         if(!online) {a.toast("请先连接相机");return;}
+        // 演示相机的格式只在本次会话内生效，避免覆盖实机的边拍边传设置。
+        if(demo) demoFormat=style;
+        else {
+            format=style;
+            a.preferences.edit().putInt("transfer-format",style).apply();
+        }
         if(desired&&!automatic) baseline=false;
+        if(desired!=automatic) {
+            receiverSession++;
+            polling=false;
+            pendingSizes.clear();
+        }
         automatic=desired;
         keepAwake();
         a.main.removeCallbacks(poll);
         if(!desired) {events.clear();a.main.removeCallbacks(arrival);}
         if(desired) {
             if(!demo&&!baseline) {
-                int token=epoch;Ptp p=ptp;
+                int token=epoch, receiver=receiverSession;Ptp p=ptp;
                 wire.execute(()->{
                     try {
                         List<Integer> ids=p.handles();
                         post(token,()->{
-                            if(!automatic) return;
-                            known.clear();known.addAll(ids);baseline=true;
+                            if(!automatic || receiver!=receiverSession) return;
+                            known.clear();known.addAll(ids);
+                            // 首次枚举期间收到的新增事件也属于本轮边拍边传。
+                            known.removeAll(events);baseline=true;
                             eventPhotos();
                         });
-                    } catch(Exception ex) {post(token,()->{automatic=false;keepAwake();failure(ex);});}
+                    } catch(Exception ex) {post(token,()->{
+                        if(receiver==receiverSession) {automatic=false;keepAwake();failure(ex);}
+                    });}
                 });
             }
             schedule();
         }
-        a.toast(desired?"只接收接下来新拍的照片":"已关闭边拍边传");a.refreshCamera();
+        a.toast(!desired?"已关闭边拍边传":style==3?"只接收接下来新拍的视频":"只接收接下来新拍的照片");a.refreshCamera();
     }
     private void schedule() {
         a.main.removeCallbacks(poll);
@@ -799,14 +839,17 @@ final class CameraLink {
         if(!online||demo||(!automatic&&!forced)||!foreground) return;
         if(polling||working||!baseline) {schedule();return;}
         polling=true;
-        int token=epoch;Ptp p=ptp;
+        int token=epoch, receiver=receiverSession;Ptp p=ptp;
         wire.execute(()->{
             try {
                 List<Integer> ids=p.handles();
                 post(token,()->{
+                    if(receiver!=receiverSession) return;
                     List<Integer> added=new ArrayList<>();
                     for(int id:ids) if(!known.contains(id)) added.add(id);
-                    known.retainAll(new HashSet<>(ids));
+                    Set<Integer> present=new HashSet<>(ids);
+                    known.retainAll(present);
+                    pendingSizes.keySet().retainAll(present);
                     if(added.size()>100) {
                         automatic=false;polling=false;
                         a.toast("存储卡内容变化较大，请刷新相册后重新开启");return;
@@ -814,12 +857,15 @@ final class CameraLink {
                     if(added.isEmpty()) {polling=false;schedule();}
                     else fetch(added,true);
                 });
-            }catch(Exception e) {post(token,()->{polling=false;failure(e);schedule();});}
+            }catch(Exception e) {post(token,()->{
+                if(receiver==receiverSession) {polling=false;failure(e);schedule();}
+            });}
         });
     }
 
-    private boolean imported(Ptp.Photo photo) {
+    boolean imported(Ptp.Photo photo) {
         if(photo.sample<0&&(photo.date.isEmpty()||photo.cameraKey.contains("||"))) return false;
+        if(photo.movie) return a.library.movies.imported(photo.key,photo.length);
         Shot previous=a.library.remote(photo.key);
         return previous!=null&&previous.file.isFile()&&previous.file.length()==photo.length;
     }
@@ -901,7 +947,7 @@ final class CameraLink {
                 }
                 ready=true;
             } else {
-                pictures.reuse(photo,file);
+                if (!photo.movie) pictures.reuse(photo,file);
                 long[] timing={-1,0,0};
                 ready=p.download(photo,file,bytes->{
                     job.bytes=bytes;
@@ -923,10 +969,19 @@ final class CameraLink {
                 return;
             }
             if(file.length()!=photo.length) throw new IOException("文件长度与相机记录不符");
-            int count=a.library.all().size();
-            try(InputStream in=new FileInputStream(file)) {a.library.receive(in,photo.name,photo.sample,photo.key);}
+            boolean duplicate;
+            if(photo.movie) {
+                try {
+                    duplicate=!a.library.movies.receiveDownload(file,photo.name,photo.key,()->paused||!foreground||epoch!=token);
+                } catch(InterruptedIOException stopped) {
+                    if(!paused && foreground && epoch==token) throw stopped;
+                    post(token,()->{working=false;job.active=false;job.status="已暂停";notifyQueue();pump();});
+                    return;
+                }
+            } else try(InputStream in=new FileInputStream(file)) {
+                duplicate=!a.library.receivePhoto(in,photo.name,photo.sample,photo.key).saved;
+            }
             file.delete();
-            boolean duplicate=a.library.all().size()==count;
             post(token,()->finished(job,duplicate));
         } catch(Exception | OutOfMemoryError e) {
             post(token,()->{
@@ -942,7 +997,9 @@ final class CameraLink {
     }
     private void finished(Job job,boolean duplicate) {
         working=false;job.finished=true;job.active=false;job.bytes=job.photo.length;
-        job.status=duplicate?"图库已有":"已存入图库";saveQueue();notifyQueue();pump();
+        job.status=duplicate?"图库已有":"已存入图库";
+        a.devices.markImported(job.photo);
+        saveQueue();notifyQueue();pump();
     }
 
     private List<Ptp.Property> readProps(Ptp p) throws IOException {
@@ -989,6 +1046,26 @@ final class CameraLink {
             } catch(Exception e) {post(token,()->{changing=false;failure(e);refreshProps();});}
         });
     }
+    void tapFocus(float x,float y) {
+        if (!live || !online || !foreground || shooting || working) return;
+        int[] coords = liveArea==null ? null : liveArea.point(x,y);
+        if (!supports(0x9205) || coords==null) { a.toast("机身未提供可用的触控对焦区域");return; }
+        a.devices.focusMark(x,y);
+        if (demo) return;
+        Ptp p = ptp;
+        int token = epoch, run = liveToken, request = ++focusSequence;
+        wire.execute(()->{
+            if (token!=epoch || run!=liveToken || focusSequence!=request || !foreground || !live) return;
+            try {
+                p.call(0x9205,coords);
+                if (run!=liveToken || focusSequence!=request || !foreground) return;
+                if (p.device.has(0x90c1)) p.call(0x90c1);
+                else post(token,()->a.toast("已移动对焦区，请在机身确认合焦"));
+            } catch (Exception e) {
+                post(token,()->{ if (run==liveToken && request==focusSequence) failure(e); });
+            }
+        });
+    }
     void focus() {
         if(!online||!supports(0x90c1)) {a.toast("当前模式不支持自动对焦");return;}
         if(demo) {a.toast("演示对焦完成");return;}
@@ -1021,7 +1098,12 @@ final class CameraLink {
         wire.execute(()->{
             try {
                 Bitmap image=sampleScene(spec,980);
-                post(token,()->{if(live){scene=image;a.devices.frame(image);}});
+                post(token,()->{
+                    if(live) {
+                        liveArea=new Ptp.LiveArea(0,0,image.getWidth()*4,image.getHeight()*4);
+                        scene=image;a.devices.frame(image);
+                    }
+                });
             }catch(Exception e){post(token,()->failure(e));}
         });
     }
@@ -1050,10 +1132,15 @@ final class CameraLink {
         int run=liveToken,token=epoch; Ptp p=ptp;
         wire.execute(()->{
             try {
-                Bitmap image=Engine.bitmap(null,p.liveFrame(),1400);
+                Ptp.LiveFrame frame=p.liveFrame();
+                BitmapFactory.Options bounds = new BitmapFactory.Options();
+                bounds.inJustDecodeBounds=true;
+                BitmapFactory.decodeByteArray(frame.jpeg,0,frame.jpeg.length,bounds);
+                Ptp.LiveArea area=Ptp.LiveArea.read(frame.header,frame.header.length,bounds.outWidth,bounds.outHeight);
+                Bitmap image=Engine.bitmap(null,frame.jpeg,1400);
                 post(token,()->{
                     if(!live||run!=liveToken) return;
-                    busyResponses=0;scene=image;a.devices.frame(image);
+                    busyResponses=0;scene=image;liveArea=area;a.devices.frame(image);
                     a.main.postDelayed(liveNext,65);
                 });
             } catch(Exception e) {
@@ -1069,7 +1156,7 @@ final class CameraLink {
     }
     void stopLive() {
         if(!live) return;
-        live=false;liveToken++;scene=null;busyResponses=0;
+        live=false;liveToken++;scene=null;liveArea=null;busyResponses=0;
         keepAwake();
         a.main.removeCallbacks(liveNext);
         if(!demo && ptp!=null) {
@@ -1079,8 +1166,32 @@ final class CameraLink {
         if(a.devices!=null) a.devices.liveChanged();
     }
 
-    void shoot() {
-        if(shooting||!online||!foreground||(!supports(0x100e)&&!supports(0x9207))) return;
+    private void review(int token,int series,Ptp p,Set<Integer> before,int remaining) {
+        if (token!=epoch || !foreground || !a.devices.currentSeries(series)) return;
+        if (remaining<=0) { a.toast("未读到新缩略图，请在相机相册确认");return; }
+        a.main.postDelayed(()->{
+            if (token!=epoch || !foreground || !a.devices.currentSeries(series)) return;
+            if (working) { review(token,series,p,before,remaining-1);return; }
+            wire.execute(()->{
+                if (token!=epoch || !foreground || !a.devices.currentSeries(series)) return;
+                try {
+                    Ptp.Photo photo=p.latestPhoto(before);
+                    if (photo!=null) {
+                        Bitmap image=Engine.bitmap(null,photo.thumb,620);
+                        post(token,()->a.devices.postview(series,photo,image));
+                        return;
+                    }
+                } catch (IOException | RuntimeException | OutOfMemoryError ignored) {}
+                post(token,()->review(token,series,p,before,remaining-1));
+            });
+        },650);
+    }
+
+    void shoot(int series,boolean postview) {
+        if(shooting||!online||!foreground||(!supports(0x100e)&&!supports(0x9207))) {
+            a.devices.cancelTimer();
+            return;
+        }
         shooting=true;
         int token=epoch;
         Ptp p=ptp;
@@ -1092,7 +1203,7 @@ final class CameraLink {
         int id=example?++demoNumber:0;
         wire.execute(()->{
             try {
-                if(token!=epoch||!foreground) {post(token,()->shooting=false);return;}
+                if(token!=epoch||!foreground||!a.devices.currentSeries(series)) {post(token,()->shooting=false);return;}
                 if(example) {
                     Bitmap result=sampleScene(exp,1800);
                     String date=new java.text.SimpleDateFormat("yyyyMMdd'T'HHmmss",Locale.US).format(new Date());
@@ -1115,19 +1226,34 @@ final class CameraLink {
                     if(!draft.renameTo(captured(photo))) throw new IOException("演示存储不足");
                     post(token,()->{
                         shooting=false;photos.add(0,photo);
-                        if(automatic&&photo.matches(format)) add(Collections.singletonList(photo));
+                        if(automatic&&photo.receives(receiverFormat())) add(Collections.singletonList(photo));
                         a.toast("演示拍摄完成，已加入演示相册");
-                        a.devices.captured();
+                        a.devices.captured(series);
                     });
+                    if (postview) {
+                        try {
+                            Bitmap image=Engine.bitmap(captured(photo),null,620);
+                            post(token,()->a.devices.postview(series,photo,image));
+                        } catch (IOException | OutOfMemoryError ignored) {}
+                    }
                 } else {
+                    Set<Integer> prior = null;
+                    if (postview && !working && p.device.has(0x1004) && p.device.has(0x1007) && p.device.has(0x1008)
+                        && (p.device.has(0x100a) || p.device.has(0x90c4))) {
+                        try { prior = new HashSet<>(p.handles()); } catch (Ptp.Reply ignored) {}
+                    }
+                    if (token!=epoch || !foreground || !a.devices.currentSeries(series)) { post(token,()->shooting=false);return; }
+                    Set<Integer> before = prior;
                     p.shoot();
                     post(token,()->{
-                        shooting=false;a.toast("相机已确认快门指令");
+                        shooting=false;
+                        a.toast(postview && before==null ? "机身已接受快门指令，暂不能回看，请在相机相册确认" : "相机已确认快门指令");
                         a.main.postDelayed(()->{ if(epoch==token) poll(true); },1300);
-                        a.devices.captured();
+                        a.devices.captured(series);
+                        if(before!=null) review(token,series,p,before,7);
                     });
                 }
-            }catch(Exception e) {post(token,()->{shooting=false;failure(e);});}
+            }catch(Exception e) {post(token,()->{shooting=false;a.devices.cancelTimer();failure(e);});}
         });
     }
 }

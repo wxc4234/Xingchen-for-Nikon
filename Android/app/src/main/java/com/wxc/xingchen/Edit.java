@@ -22,6 +22,11 @@ final class Edit implements Cloneable {
     int font, ink;
     String film = "", text = "", body = "", specs = "";
     RectF crop = new RectF(0,0,1,1);
+    // SmartLook 不可变，可安全地在撤销快照之间共享。
+    SmartLook smart;
+    ProColor pro;
+    LocalEdits local;
+    int vertical, horizontal;
 
     Edit copy() {
         try {
@@ -29,6 +34,8 @@ final class Edit implements Cloneable {
             v.knobs = knobs.clone();
             v.raw = raw.clone();
             v.crop = new RectF(crop);
+            v.pro = pro == null ? null : pro.copy();
+            v.local = local == null ? null : local.copy();
             return v;
         } catch (CloneNotSupportedException impossible) { throw new AssertionError(impossible); }
     }
@@ -37,6 +44,8 @@ final class Edit implements Cloneable {
     void paste(Edit v, boolean color, boolean frame) {
         if (color) {
             knobs = v.knobs.clone();
+            smart = v.smart;
+            pro = v.pro == null ? null : v.pro.copy();
             auto = v.auto; autoMix = v.autoMix; film = v.film; mix = v.mix;
         }
         if (frame) {
@@ -49,7 +58,7 @@ final class Edit implements Cloneable {
     }
 
     void resetCrop() {
-        turns = straight = ratio = 0;
+        turns = straight = ratio = vertical = horizontal = 0;
         mirror = false;
         crop.set(0,0,1,1);
     }
@@ -59,12 +68,18 @@ final class Edit implements Cloneable {
     }
 
     boolean styled() {
-        return auto || !film.isEmpty() || !Arrays.equals(knobs,new int[KNOBS.length]) ||
+        return pro != null || local != null || vertical != 0 || horizontal != 0 ||
+            smart != null || auto || !film.isEmpty() || !Arrays.equals(knobs,new int[KNOBS.length]) ||
             !Arrays.equals(raw,new int[RAW.length]) || camera || !recover || mark > 0 || border > 0 || turns != 0 ||
             mirror || straight != 0 || !crop.equals(new RectF(0,0,1,1));
     }
 
-    JSONObject json() {
+    // 缩略图和撤销比较仅使用内容摘要，完整的像素选区、笔触只在写入照片时序列化。
+    String previewKey() { return Library.key(json(true).toString()); }
+
+    JSONObject json() { return json(false); }
+
+    private JSONObject json(boolean preview) {
         try {
             return new JSONObject().put("knobs",new JSONArray(knobs)).put("raw",new JSONArray(raw))
                 .put("auto",auto).put("camera",camera).put("recover",recover).put("mirror",mirror)
@@ -76,6 +91,11 @@ final class Edit implements Cloneable {
                 .put("font",font).put("ink",ink)
                 .put("blur",blur).put("matte",matte).put("film",film).put("text",text)
                 .put("body",body).put("specs",specs)
+                .put("smart", smart == null ? null : smart.json())
+                .put("pro", pro == null ? null : new JSONArray(pro.values))
+                .put("local", local == null ? null : local.json(preview))
+                .put("vertical", vertical == 0 ? null : Integer.valueOf(vertical))
+                .put("horizontal", horizontal == 0 ? null : Integer.valueOf(horizontal))
                 .put("crop",new JSONArray(new float[]{crop.left,crop.top,crop.right,crop.bottom}));
         } catch (JSONException impossible) { throw new IllegalStateException(impossible); }
     }
@@ -83,6 +103,11 @@ final class Edit implements Cloneable {
     static Edit read(JSONObject j) {
         Edit e = new Edit();
         if (j == null) return e;
+        e.smart = SmartLook.read(j.optJSONObject("smart"));
+        e.pro = ProColor.read(j.optJSONArray("pro"));
+        e.local = LocalEdits.read(j.optJSONObject("local"));
+        e.vertical = Math.max(-100, Math.min(100,j.optInt("vertical")));
+        e.horizontal = Math.max(-100, Math.min(100,j.optInt("horizontal")));
         JSONArray a = j.optJSONArray("knobs"), b = j.optJSONArray("raw"), c = j.optJSONArray("crop");
         if (a != null) for (int i=0;i<e.knobs.length;i++) e.knobs[i] = a.optInt(i);
         if (b != null) for (int i=0;i<e.raw.length;i++) e.raw[i] = b.optInt(i);

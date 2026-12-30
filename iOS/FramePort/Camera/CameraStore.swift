@@ -15,6 +15,12 @@ final class CameraStore: ObservableObject {
     @Published private(set) var parametersBusy = false
     @Published private(set) var frame: UIImage?
     @Published private(set) var live = false
+    @Published private(set) var focusArea: LiveArea?
+    @Published private(set) var focusPoint: CGPoint?
+    @Published private(set) var recentCapture: CaptureReview?
+    private var focusTask: Task<Void,Never>?
+    private var shooting = false
+    private var previewShot: Task<Void,Never>?
     @Published var remoteError: String?
     @Published var galleryError: String?
     @Published var queueVisible = false
@@ -56,8 +62,17 @@ final class CameraStore: ObservableObject {
         launchChecked = true
         if connectOnLaunch && hasQuickConnect && foreground { quickConnect() }
     }
-    @Published var autoFormat = TransferFormat(rawValue: UserDefaults.standard.string(forKey: "autoFormat") ?? "") ?? .raw {
-        didSet { UserDefaults.standard.set(autoFormat.rawValue, forKey: "autoFormat") }
+    @Published var autoFormat: TransferFormat {
+        didSet { preferences.set(autoFormat.rawValue, forKey: "autoFormat") }
+    }
+    // 体验视频接收不能覆盖下次连接真实机身时使用的照片格式。
+    @Published private var demoFormat = TransferFormat.all
+    var receiverFormat: TransferFormat {
+        get { simulated ? demoFormat : autoFormat }
+        set {
+            if simulated { demoFormat = newValue }
+            else { autoFormat = newValue }
+        }
     }
     @Published private var remaining: [UInt32] = []
     let library: Library
@@ -68,6 +83,7 @@ final class CameraStore: ObservableObject {
     private var transfer: Task<Void, Never>?
     private var preview: Task<Void, Never>?
     private var known: Set<UInt32> = []
+    private var pendingSizes = [UInt32: Int]()
     @Published private var activeKey: String?
     private var generation = UUID()
     private var listID = UUID()
@@ -133,6 +149,7 @@ final class CameraStore: ObservableObject {
         self.wifi = wifi
         self.vault = vault
         self.preferences = preferences
+        autoFormat = TransferFormat(rawValue: preferences.string(forKey: "autoFormat") ?? "") ?? .raw
         connectOnLaunch = preferences.bool(forKey: "connectOnLaunch")
         autoImportBody = preferences.data(forKey: "autoImportBody")
         if let address = preferences.string(forKey: "cameraHotspotIP"), CameraAddress.valid(address) { host = address }
@@ -247,6 +264,7 @@ final class CameraStore: ObservableObject {
         connecting = true
         waitingForWiFi = false
         simulated = demo
+        if demo { demoFormat = .all }
         updateIdleTimer()
         guard demo || foreground else { message = "回到前台后会自动重连"; return }
         if !fallbackToHotspot { linkStarted = .now }
@@ -417,7 +435,7 @@ final class CameraStore: ObservableObject {
             if plan.watch { watch(previous: plan.previous) }
         } else {
             if rememberAutoImport { watch(previous: nil) }
-            library.toast(failedToSave ? "已连接，但未能记住相机网络" : auto ? "已连接，自动接收新照片" : "已连接 \(device.model)")
+            library.toast(failedToSave ? "已连接，但未能记住相机网络" : auto ? "已连接，自动接收\(receiverFormat == .movies ? "新视频" : "新照片")" : "已连接 \(device.model)")
         }
         refresh()
         if !simulated {
@@ -543,7 +561,7 @@ final class CameraStore: ObservableObject {
     }
 
     private func updateIdleTimer() {
-        UIApplication.shared.isIdleTimerDisabled = foreground && (downloading || (connecting && !simulated) || auto || live)
+        UIApplication.shared.isIdleTimerDisabled = foreground && (downloading || (connecting && !simulated) || auto || live || shooting)
     }
 
     func disconnect(abrupt: Bool = false) {
@@ -587,6 +605,10 @@ final class CameraStore: ObservableObject {
         remaining = []
         live = false
         liveID = UUID()
+        resetCapture()
+        focusArea = nil
+        focusPoint = nil
+        focusTask?.cancel()
         frame = nil
         loading = false
         parametersBusy = false
@@ -617,7 +639,7 @@ final class CameraStore: ObservableObject {
 
     // 一次只优化屏幕中可见的照片。快速滑动时取消后面的请求，不让旧缩略图堵住大图和原片。
     func sharpenGrid(_ file: CameraFile) async throws -> Data? {
-        guard let session, online else { return nil }
+        guard !file.movie, let session, online else { return nil }
         try await waitForSlot(session)
         let bytes = try await session.gridPhoto(file)
         try Task.checkCancellation()
@@ -630,6 +652,13 @@ final class CameraStore: ObservableObject {
         let token = UUID()
         inspecting = token
         defer { if inspecting == token { inspecting = nil } }
+        if file.movie {
+            let poster: Data?
+            if let thumb = file.thumb { poster = thumb }
+            else { poster = try? await session.thumbnail(file.id) }
+            guard let poster, let image = UIImage(data:poster) else { throw Note("相机没有提供视频封面，传入原件后可在图库的视频页回放。") }
+            return CardDetail(image:image,kind:.grid,finer:false)
+        }
         if alreadySaved(file), let saved = library.shots.first(where: { $0.importedFrom == file.key }),
            let image = try? await RenderEngine.shared.render(saved, Recipe(), limit: fine ? 6000 : 2560) {
             try Task.checkCancellation()
@@ -698,18 +727,33 @@ final class CameraStore: ObservableObject {
         for id in new {
             try await waitForSlot(camera)
             do {
-                if var item = try await camera.file(id) {
-                    try Task.checkCancellation()
-                    if !files.contains(where: { $0.id == id }) { files.insert(item, at: 0) }
-                    if simulated || autoFormat.includes(item) { enqueue([item], show: false) }
+                let entry = try await camera.file(id, includePending: true)
+                try Task.checkCancellation()
+                if var item = entry {
+                    // 写卡尚未结束时，ObjectAdded 可能先于有效长度到达。
+                    // 等下次轮询再读文件信息，不入队空文件，也不阻塞其余照片。
+                    if item.waitingForSize {
+                        pendingSizes[id, default: 0] += 1
+                        if pendingSizes[id, default: 0] < 12 { continue }
+                        pendingSizes[id] = nil
+                        known.insert(id)
+                        if receiverFormat.receives(item, demo: simulated) {
+                            library.toast("\(item.name) 尚无有效长度，请写卡完成后在相机相册重试")
+                        }
+                        continue
+                    }
+                    files.removeAll { $0.id == id }
+                    files.insert(item, at: 0)
+                    if receiverFormat.receives(item,demo:simulated) { enqueue([item],show:false) }
                     known.insert(id)
                     item.thumb = try await thumbnail(for: item, camera: camera)
                     try Task.checkCancellation()
                     if let i = files.firstIndex(where: { $0.key == item.key }) { files[i] = item }
                 }
+                pendingSizes[id] = nil
                 known.insert(id)
-            } catch CameraFault.response(0x2009) {
-                // 机身可能先发事件再写完目录，留给下一次轮询重试。
+            } catch CameraFault.response(let code) where code == 0x2009 || code == 0x2019 {
+                // 机身可能先发事件再写完目录，或仍在写卡。保留接收状态，留给下一次轮询。
                 continue
             }
         }
@@ -718,6 +762,7 @@ final class CameraStore: ObservableObject {
     func setAuto(_ enabled: Bool) {
         monitor?.cancel()
         pendingEvents = []
+        pendingSizes.removeAll()
         known = []
         hasBaseline = false
         auto = false
@@ -735,7 +780,8 @@ final class CameraStore: ObservableObject {
                 else {
                     let initial = try await session.handles()
                     try Task.checkCancellation()
-                    known = Set(initial)
+                    // 开启接收后、读取首个文件列表期间到达的拍摄事件仍属于新片。
+                    known = Set(initial).subtracting(pendingEvents)
                 }
                 hasBaseline = true
                 var poll = previous == nil ? ContinuousClock.now.advanced(by: .seconds(5)) : .now
@@ -753,6 +799,7 @@ final class CameraStore: ObservableObject {
                             let current = Set(ids)
                             try await acceptNew(current, camera: session)
                             known.formIntersection(current)
+                            pendingSizes = pendingSizes.filter { current.contains($0.key) }
                         } catch CameraFault.response(0x2019) { /* 下次查询 */ }
                         poll = ContinuousClock.now.advanced(by: .seconds(5))
                     }
@@ -792,6 +839,11 @@ final class CameraStore: ObservableObject {
 
     func clearCompleted() { jobs.removeAll { $0.state.finished } }
 
+    func releasePreviews() async {
+        thumbs.removeAllObjects()
+        await session?.releasePreviews()
+    }
+
     func remove(_ job: Job) {
         guard job.id != activeKey else { return }
         recovery?.resume.remove(job.id)
@@ -824,9 +876,13 @@ final class CameraStore: ObservableObject {
 
     private func alreadySaved(_ entry: CameraFile) -> Bool {
         guard !simulated, info?.identity.isEmpty == false, !entry.dateString.isEmpty else { return false }
+        if entry.movie {
+            return library.movies.contains { $0.importedFrom == entry.key && $0.bytes == Int64(entry.size) &&
+                $0.url.holdsOriginal(bytes: $0.bytes) }
+        }
         return library.shots.contains { shot in
             guard shot.importedFrom == entry.key, shot.bytes == Int64(entry.size) else { return false }
-            return (try? shot.original.resourceValues(forKeys: [.fileSizeKey]).fileSize) == Int(entry.size)
+            return shot.original.holdsOriginal(bytes: shot.bytes)
         }
     }
 
@@ -866,13 +922,18 @@ final class CameraStore: ObservableObject {
                 })
                 try Task.checkCancellation()
                 if let transferRate, !demo { lastTransferRate = transferRate }
-                let saved = try await library.add(temp, name: job.file.name, origin: demo ? .sample : .camera, key: job.id, date: job.file.date)
+                let isNew: Bool
+                if job.file.movie {
+                    isNew = try await library.addMovie(temp,name:job.file.name,key:job.id,downloaded:true)
+                } else {
+                    isNew = try await library.add(temp,name:job.file.name,origin:demo ? .sample : .camera,key:job.id,date:job.file.date).isNew
+                }
                 try? FileManager.default.removeItem(at: temp)
                 if let i = jobs.firstIndex(where: { $0.id == job.id }) {
-                    jobs[i].state = saved.isNew ? .saved : .duplicate
+                    jobs[i].state = isNew ? .saved : .duplicate
                 }
                 saveQueue()
-                if !queueVisible { library.toast(saved.isNew ? "已传入 \(job.file.name)" : "已跳过重复照片") }
+                if !queueVisible { library.toast(isNew ? "已传入 \(job.file.name)" : "已跳过重复文件") }
             } catch {
                 if let fault = error as? CameraFault, fault == .lost || fault == .timeout {
                     lost(id)
@@ -915,9 +976,71 @@ final class CameraStore: ObservableObject {
         }
     }
 
-    func shoot() async throws {
-        guard let session, online else { throw CameraFault.lost }
+    func preparingShots(_ active: Bool) {
+        if active { previewShot?.cancel(); recentCapture = nil }
+        shooting = active
+        updateIdleTimer()
+    }
+
+    func resetCapture() {
+        previewShot?.cancel()
+        previewShot = nil
+        recentCapture = nil
+        preparingShots(false)
+    }
+
+    // 返回是否能安排拍后回看，未获取到快门前目录不影响发出单次快门。
+    func shoot(review: Bool = false) async throws -> Bool {
+        guard let session, online, foreground else { throw CameraFault.lost }
+        previewShot?.cancel()
+        recentCapture = nil
+        var baseline: Set<UInt32>?
+        if review, !downloading, let info, info.operations.isSuperset(of:[0x1004,0x1007,0x1008]),
+           !info.operations.isDisjoint(with:[0x100a,0x90c4]), let ids = try? await session.handles() {
+            baseline = Set(ids)
+        }
+        try Task.checkCancellation()
+        guard self.session === session, foreground else { throw CancellationError() }
         try await session.shutter()
+        try Task.checkCancellation()
+        guard review, let baseline, self.session === session, foreground else { return false }
+        previewShot = Task {
+            for _ in 0..<7 {
+                do {
+                    try await Task.sleep(for:.milliseconds(650))
+                    guard self.session === session, foreground else { return }
+                    if downloading || inspecting != nil { continue }
+                    if let shot = try await session.latestPhoto(since:baseline), self.session === session, !Task.isCancelled {
+                        recentCapture = shot
+                        return
+                    }
+                } catch is CancellationError { return }
+                catch { continue }
+            }
+            if !Task.isCancelled, self.session === session { library.toast("未读到新缩略图，请在相机相册确认") }
+        }
+        return true
+    }
+
+    func focus(at point: CGPoint) {
+        guard let session, live, foreground, !shooting, !downloading else { return }
+        guard let area = focusArea, info?.operations.contains(0x9205)==true else {
+            library.toast("机身未提供可用的触控对焦区域")
+            return
+        }
+        focusTask?.cancel()
+        let token = liveID
+        focusPoint = point
+        focusTask = Task {
+            defer { if !Task.isCancelled && token==liveID { focusPoint = nil } }
+            do {
+                let driven = try await session.moveFocus(point,area:area)
+                guard !Task.isCancelled,token==liveID else { return }
+                if !driven { library.toast("已移动对焦区，请在机身确认合焦") }
+                try await Task.sleep(for:.milliseconds(1300))
+            } catch is CancellationError { }
+            catch { if !Task.isCancelled && token==liveID { remoteError = error.localizedDescription } }
+        }
     }
 
     func focus() {
@@ -942,9 +1065,11 @@ final class CameraStore: ObservableObject {
                 while !Task.isCancelled {
                     if downloading { try await Task.sleep(for: .milliseconds(250)); continue }
                     do {
-                        let data = try await session.liveFrame()
+                        let packet = try await session.viewfinder()
                         try Task.checkCancellation()
-                        guard let image = UIImage(data: data) else { throw CameraFault.invalid }
+                        guard let image = UIImage(data:packet.jpeg) else { throw CameraFault.invalid }
+                        let area = image.imageOrientation == .up ? LiveArea.read(packet.header,jpeg:image.size) : nil
+                        if area != focusArea { focusArea = area }
                         frame = image
                         busy = 0
                     } catch CameraFault.response(0x2019) where busy < 12 { busy += 1 }
@@ -962,6 +1087,10 @@ final class CameraStore: ObservableObject {
     func stopLive() {
         guard live else { return }
         preview?.cancel()
+        liveID = UUID()
+        focusTask?.cancel()
+        focusPoint = nil
+        focusArea = nil
         live = false
         updateIdleTimer()
         frame = nil

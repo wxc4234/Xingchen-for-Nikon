@@ -48,6 +48,7 @@ struct Framing: Codable, Equatable {
     var x = 0.5
     var y = 0.5
     var window: CropWindow?
+    var keystone: Keystone?
 }
 
 struct Grade: Codable, Equatable {
@@ -73,6 +74,9 @@ struct Grade: Codable, Equatable {
     var vignette = 0.0
     var grain = 0.0
     var noise = 0.0
+    // 与基础调节、旧滤镜独立，旧配方缺少该字段时保持原来的渲染路径。
+    var smart: SmartLook?
+    var pro: ProColor?
 }
 
 struct Recipe: Codable, Equatable {
@@ -85,6 +89,7 @@ struct Recipe: Codable, Equatable {
     var showDate = false
     // 旧版本的配方没有这个字段。关闭相机水印后，恢复之前选的边框。
     var cameraMark: CameraMark?
+    var local: LocalEdits?
 
     var hasDecoration: Bool {
         border != .off || !text.isEmpty || showDate || cameraMark != nil
@@ -96,6 +101,9 @@ struct Recipe: Codable, Equatable {
         if full {
             value = source
             value.raw.cameraPreview = raw.cameraPreview
+            // 修复采样点和蒙版只对原片有效。全量粘贴也不能覆盖目标照片的局部工作。
+            value.local = local
+            value.crop.keystone = crop.keystone
             // 只借用版式。手填参数专属于这一张，不能跟随配方套到别的照片。
             value.cameraMark?.custom = cameraMark?.custom
             return value

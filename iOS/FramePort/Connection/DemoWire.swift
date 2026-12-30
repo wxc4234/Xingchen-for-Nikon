@@ -118,7 +118,7 @@ actor DemoWire: PTPWire {
                 bytes.ptp("Nikon")
                 bytes.put(UInt16(0))
                 bytes.list([0x1001, 0x1002, 0x1003, 0x1004, 0x1007, 0x1008, 0x100A, 0x1009, 0x101B,
-                            0x1014, 0x1016, 0x9201, 0x9202, 0x9203, 0x9207, 0x90C1] as [UInt16])
+                            0x1014, 0x1016, 0x9201, 0x9202, 0x9203, 0x9205, 0x9207, 0x90C1] as [UInt16])
                 bytes.put(UInt32(0))
                 bytes.list(values.keys.sorted())
                 bytes.put(UInt64(0))
@@ -165,7 +165,17 @@ actor DemoWire: PTPWire {
             case 0x9203:
                 guard live, album.count >= 3 else { reply(id, status: 0x2019); return }
                 if cachedFrame == nil { cachedFrame = try render(album[album.count % 3], edge: 960, exposure: true) }
-                bytes = cachedFrame ?? Data()
+                if let frame = cachedFrame, let image = CIImage(data:frame) {
+                    let w = UInt16(image.extent.width), h = UInt16(image.extent.height)
+                    for n in [w,h,w*4,h*4,w*4,h*4,w*2,h*2] { bytes.put(n.bigEndian) }
+                    bytes.append(frame)
+                }
+            case 0x9205:
+                guard live, r.left == 4, key < 3840, try r.number(UInt32.self)<3840 else {
+                    reply(id,status:0x201D); return
+                }
+                reply(id)
+                return
             case 0x9207:
                 guard album.count >= 3, album.count < 100 else { reply(id, status: 0x200C); return }
                 album.append(try render(album[album.count % 3], edge: 1380, exposure: true))
